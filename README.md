@@ -74,7 +74,6 @@ Something wrong? **Revert** puts your display back to normal.
 ## Good to know
 
 - No colorimeter support: you adjust by eye.
-- Tuned on an Alienware AW2725DF (QD-OLED), but works with any HDR monitor.
 - Settings and presets live in `%LOCALAPPDATA%\HDRForge`.
 
 ## For developers
