@@ -1,0 +1,17 @@
+*.py[cod]
+.DS_Store
+Thumbs.db
+__pycache__/
+# Local data when run from source (the app keeps its own in %LOCALAPPDATA%\HDRForge)
+cache/
+**/presets/.history/
+**/profiles/*.icm
+settings.json
+settings.tmp
+test_settings.json
+test_settings.tmp
+# Build
+build/
+dist/
+.venv*/
+*.spec

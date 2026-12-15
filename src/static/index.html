@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HDRForge</title>
+  <link rel="icon" href="/favicon.ico" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" />
+  <link rel="icon" type="image/png" href="/icon-256.png" sizes="256x256" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="appbar" id="appbar">
+    <div class="brand">
+      <h1>HDRForge</h1>
+    </div>
+
+    <span class="divider"></span>
+
+    <div class="toolbar">
+      <div class="history-btns">
+        <button id="btnUndo" class="btn btn-ghost btn-icon" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>&#x21B6;</button>
+        <button id="btnRedo" class="btn btn-ghost btn-icon" title="Redo (Ctrl+Y or Ctrl+Shift+Z)" aria-label="Redo" disabled>&#x21B7;</button>
+      </div>
+      <div class="field-inline">
+        <label for="displaySelect">Display</label>
+        <select id="displaySelect" aria-label="Display"></select>
+      </div>
+      <div class="field-inline">
+        <label for="presetSelect">Preset</label>
+        <select id="presetSelect" aria-label="Preset"></select>
+        <span id="presetDirty" class="preset-dirty hidden" title="Settings differ from the saved preset">edited</span>
+        <button id="btnSavePreset" class="btn btn-ghost" title="Save over the selected preset">Save</button>
+        <div class="menu-wrap">
+          <button id="btnPresetMenu" class="btn btn-ghost btn-caret" title="More preset actions" aria-haspopup="true">&#x25BE;</button>
+          <div id="presetMenu" class="menu hidden" role="menu">
+            <button data-action="saveas" role="menuitem">Save as new preset&hellip;</button>
+            <button data-action="undo" role="menuitem">Undo last save</button>
+            <button data-action="redo" role="menuitem">Redo save</button>
+            <button data-action="discard" role="menuitem">Discard unsaved changes</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="actions-right">
+      <button id="btnInstall" class="btn btn-ghost" title="Install under the profile name and make it this display's HDR profile (listed in Settings > Display > Color profile)"><span class="btn-long">Install to Windows</span><span class="btn-short">Install</span></button>
+      <button id="btnExport" class="btn btn-ghost" title="Download .icm profile (or add via Settings > Display > Color profile)"><span class="btn-long">Export .icm</span><span class="btn-short">Export</span></button>
+      <button id="btnResetDisplay" class="btn btn-ghost" title="Remove HDRForge profiles from this display">Revert</button>
+      <button id="btnReload" class="btn btn-ghost" title="Restart server with latest code and reload page">Reload</button>
+      <span class="divider"></span>
+      <div class="apply-group">
+        <label class="auto-apply" title="Re-apply automatically when settings change">
+          <input type="checkbox" id="autoApply" />
+          Auto
+          <input type="number" id="autoApplyInterval" min="1" max="600" step="1" value="3" />s
+        </label>
+        <span id="applyState" class="status-tag status-idle">Not applied</span>
+        <button id="btnApply" class="btn btn-primary" title="Install to System32\spool\drivers\color and set active (requires Admin)">Apply live</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- LEFT: visualisation -->
+    <section class="visual-col">
+      <div class="pane-bar">
+        <div class="tabs" id="viewTabs">
+          <button class="tab active" data-view="full">PQ curve</button>
+          <button class="tab" data-view="near_black">Near-black<span class="nb-range wide-only"> (0&ndash;15 nits)</span></button>
+          <button class="tab" data-view="cie">Gamut<span class="wide-only"> &amp; matrix</span></button>
+          <button class="tab" data-view="patterns"><span class="wide-only">Test p</span><span class="narrow-only">P</span>atterns</button>
+          <button class="tab" data-view="profiles">Profiles</button>
+        </div>
+        <div class="card-tools curve-only">
+          <label class="toggle" title="Show how much the curve changes saturation at each brightness">
+            <input type="checkbox" id="showSat" /> Saturation
+          </label>
+          <span class="pick-group" title="Point the mouse at a pixel on any monitor (a game, a video) during the countdown. Its real HDR brightness becomes a new curve point.">
+            <button id="btnPickPixel" class="btn btn-xs btn-secondary">Pick<span class="wide-only"> from screen</span></button>
+            <select id="pickDelay" class="select-xs" aria-label="Countdown before the pick">
+              <option value="3">3 s</option>
+              <option value="5" selected>5 s</option>
+              <option value="10">10 s</option>
+            </select>
+          </span>
+          <button id="btnResetPoints" class="btn btn-xs btn-ghost" title="Reset points">Reset<span class="wide-only"> points</span></button>
+        </div>
+      </div>
+
+      <div class="canvas-wrap curve-only" id="curveWrap">
+        <canvas id="curveCanvas" tabindex="0"></canvas>
+        <div class="sat-head sat-part hidden">
+          <span>Curve saturation gain <span class="muted">(1.00 = neutral; steeper slope increases saturation)</span></span>
+        </div>
+        <canvas id="satCanvas" class="sat-part hidden"></canvas>
+      </div>
+
+      <div class="canvas-wrap hidden" id="cieWrap">
+        <canvas id="cieCanvas"></canvas>
+        <div class="matrix-box">
+          <div class="matrix-title">MHC2 3&times;3 XYZ Matrix</div>
+          <pre id="matrixReadout"></pre>
+        </div>
+      </div>
+
+      <div class="patterns-wrap profiles-wrap hidden" id="profilesWrap">
+        <div class="pattern-controls">
+          <div>
+            <div class="pattern-title" id="profilesTitle">HDR color profiles</div>
+            <div class="pattern-note" id="profilesNote">Windows applies one HDR profile per display. Open any profile with HDR (MHC2) data to adjust it here.</div>
+          </div>
+          <div class="pattern-tools">
+            <label class="btn btn-xs btn-secondary" for="importFile" title="Load an .icm/.icc file into the editor (it is not installed until you apply or install it)">Import file&hellip;</label>
+            <input type="file" id="importFile" accept=".icm,.icc" hidden />
+            <button id="btnProfilesRefresh" class="btn btn-xs btn-ghost">Refresh</button>
+          </div>
+        </div>
+        <table class="profiles-table">
+          <thead><tr><th>Profile</th><th>Peak</th><th>Made by</th><th></th></tr></thead>
+          <tbody id="profilesBody"></tbody>
+        </table>
+        <label class="toggle profiles-sdr-toggle"><input type="checkbox" id="showSdrProfiles" /> Show SDR-only profiles</label>
+      </div>
+
+      <div class="patterns-wrap hidden" id="patternsWrap">
+        <div class="pattern-controls">
+          <span id="patternTarget">Absolute-nit HDR patterns passing through the active display profile.</span>
+          <div class="pattern-tools">
+            <div class="segmented" id="patternFormat">
+              <button data-format="video" title="VP9 10-bit PQ video (works in Firefox)">HDR video</button>
+              <button data-format="image" title="16-bit PQ PNG (Chrome / Edge)">HDR image</button>
+            </div>
+            <button id="btnFullscreenPattern" class="btn btn-xs btn-secondary">Fullscreen</button>
+          </div>
+        </div>
+        <div id="hdrWarning" class="hdr-warning hidden">
+          <div>
+            <strong id="hdrWarningTitle"></strong>
+            <div id="hdrWarningText"></div>
+          </div>
+          <button id="btnUseVideo" class="btn btn-primary hidden">Use HDR video</button>
+          <a id="btnOpenEdge" class="btn btn-primary hidden" href="#">Open patterns in Edge</a>
+        </div>
+        <div id="patternsOnlyNote" class="pattern-note hidden">Patterns only. Adjust settings in the main window; applied profiles update this view automatically.</div>
+        <div id="patternStage" class="pattern-stage"></div>
+      </div>
+
+      <div class="status-strip">
+        <span id="hoverReadout" class="readout">&nbsp;</span>
+        <span class="help curve-only">Click to add &middot; drag to move &middot; right-click or Del to remove &middot; arrows nudge</span>
+      </div>
+    </section>
+
+    <!-- RIGHT: controls -->
+    <aside class="settings">
+      <div class="pane-bar settings-top">
+        <div class="search-box">
+          <input type="search" id="settingsSearch" placeholder="Filter settings ( / )" autocomplete="off" spellcheck="false" />
+        </div>
+        <button id="btnResetAll" class="btn btn-xs btn-ghost" title="Reset everything except peak luminance and name">Reset all</button>
+      </div>
+
+      <div class="settings-body">
+        <nav class="rail" id="rail">
+          <button class="rail-item" data-cat="changed" style="--c:#d4d4d4">
+            <span class="swatch"></span><span class="name">Changed</span><span class="count"></span>
+          </button>
+          <div class="rail-sep"></div>
+          <button class="rail-item" data-cat="peak" style="--c:#d99b38">
+            <span class="swatch"></span><span class="name">Peak &amp; metadata</span><span class="count"></span>
+          </button>
+          <button class="rail-item" data-cat="shadows" style="--c:#9d7cd8">
+            <span class="swatch"></span><span class="name">Shadows</span><span class="count"></span>
+          </button>
+          <button class="rail-item" data-cat="midtones" style="--c:#4da6a9">
+            <span class="swatch"></span><span class="name">Midtones</span><span class="count"></span>
+          </button>
+          <button class="rail-item" data-cat="color" style="--c:#d4748a">
+            <span class="swatch"></span><span class="name">Color</span><span class="count"></span>
+          </button>
+          <button class="rail-item" data-cat="white" style="--c:#d98752">
+            <span class="swatch"></span><span class="name">White point</span><span class="count"></span>
+          </button>
+          <button class="rail-item" data-cat="sdr" style="--c:#6db37f">
+            <span class="swatch"></span><span class="name">SDR desktop</span><span class="count"></span>
+          </button>
+          <button class="rail-item" data-cat="rgb" style="--c:#9e9e9e">
+            <span class="swatch"></span><span class="name">RGB gains</span><span class="count"></span>
+          </button>
+        </nav>
+
+        <div class="panel" id="settingsPanel">
+          <section class="cat" data-cat="peak" style="--c:#d99b38">
+            <header class="cat-head">
+              <h2>Peak &amp; metadata</h2>
+              <p>ST.2086 capabilities reported to Windows and games. Does not clip the LUT.</p>
+            </header>
+            <div class="setting quick-nits" data-search="true black 400 peak 1000 mode osd preset">
+              <button class="btn btn-secondary" data-set-nits="460">True Black 400 (460)</button>
+              <button class="btn btn-secondary" data-set-nits="1000">Peak 1000 (1000)</button>
+            </div>
+            <div data-sliders="meta"></div>
+            <div class="setting form-row" data-search="profile name file">
+              <label for="profile_name">Profile name</label>
+              <input type="text" id="profile_name" value="Custom HDR" />
+            </div>
+          </section>
+
+          <section class="cat" data-cat="shadows" style="--c:#9d7cd8">
+            <header class="cat-head">
+              <h2>Shadows</h2>
+              <p>Near-black roll-off for lifted dark levels.</p>
+            </header>
+            <div data-sliders="shadows"></div>
+          </section>
+
+          <section class="cat" data-cat="midtones" style="--c:#4da6a9">
+            <header class="cat-head">
+              <h2>Midtones</h2>
+              <p>Highlight-safe midtone boost; rolls back to 1:1 before the protect ceiling.</p>
+            </header>
+            <div data-sliders="midtones"></div>
+          </section>
+
+          <section class="cat" data-cat="color" style="--c:#d4748a">
+            <header class="cat-head">
+              <h2>Color</h2>
+              <p>3&times;3 XYZ gamut and saturation matrix. Preserves D65 white luminance.</p>
+            </header>
+            <div class="setting imported-matrix hidden" id="importedMatrixRow" data-search="imported matrix profile import">
+              <span>Imported color matrix</span>
+              <span class="muted" id="importedMatrixInfo">from an imported profile; the settings below apply on top</span>
+              <button id="btnDropMatrix" class="btn btn-xs btn-ghost">Remove</button>
+            </div>
+            <div class="setting form-row" data-select-row="color_preset" data-search="target color space gamut primaries p3 rec2020 srgb qd-oled native">
+              <div class="row-head">
+                <label for="color_preset">Target color space</label>
+                <button class="reset" data-reset-select="color_preset" data-default="native" title="Reset to Native">&#x21ba;</button>
+              </div>
+              <select id="color_preset">
+                <option value="native">Native / identity (no remap)</option>
+                <option value="p3">DCI-P3 (Display P3)</option>
+                <option value="qdoled">QD-OLED (typical native)</option>
+                <option value="rec2020">Rec.2020</option>
+                <option value="srgb">sRGB / Rec.709</option>
+                <option value="custom">Custom primaries (CIE xy)</option>
+              </select>
+            </div>
+            <div class="setting form-row" data-select-row="gamut_mode" data-search="gamut direction expand clamp richer wider">
+              <div class="row-head">
+                <label for="gamut_mode">Gamut direction</label>
+                <button class="reset" data-reset-select="gamut_mode" data-default="expand" title="Reset to Expand">&#x21ba;</button>
+              </div>
+              <select id="gamut_mode">
+                <option value="expand">Expand (richer / wider colors)</option>
+                <option value="clamp">Clamp (constrain to sRGB)</option>
+              </select>
+            </div>
+            <div id="customPrimariesBox" class="setting custom-primaries hidden" data-search="custom primaries cie xy red green blue">
+              <div class="primaries-grid">
+                <div><label>Red x</label><input type="number" id="pr_rx" step="0.005" min="0.4" max="0.75" value="0.680" /></div>
+                <div><label>Red y</label><input type="number" id="pr_ry" step="0.005" min="0.2" max="0.45" value="0.320" /></div>
+                <div><label>Green x</label><input type="number" id="pr_gx" step="0.005" min="0.1" max="0.45" value="0.265" /></div>
+                <div><label>Green y</label><input type="number" id="pr_gy" step="0.005" min="0.5" max="0.85" value="0.690" /></div>
+                <div><label>Blue x</label><input type="number" id="pr_bx" step="0.005" min="0.1" max="0.25" value="0.150" /></div>
+                <div><label>Blue y</label><input type="number" id="pr_by" step="0.005" min="0.02" max="0.15" value="0.060" /></div>
+              </div>
+            </div>
+            <div data-sliders="color"></div>
+          </section>
+
+          <section class="cat" data-cat="white" style="--c:#d98752">
+            <header class="cat-head">
+              <h2>White point</h2>
+              <p>CIE daylight CCT (6500 K = D65) and Duv tint via Bradford adaptation.</p>
+            </header>
+            <div data-sliders="white"></div>
+          </section>
+
+          <section class="cat" data-cat="sdr" style="--c:#6db37f">
+            <header class="cat-head">
+              <h2>SDR desktop</h2>
+              <p>Remaps Windows' piecewise sRGB SDR-in-HDR curve to pure gamma. Keep at 0% for HDR games.</p>
+            </header>
+            <div data-sliders="sdr"></div>
+          </section>
+
+          <section class="cat" data-cat="rgb" style="--c:#9e9e9e">
+            <header class="cat-head">
+              <h2>RGB gains</h2>
+              <p>Linear per-channel BT.2020 gain in the 1D LUT.</p>
+            </header>
+            <div data-sliders="rgb"></div>
+          </section>
+
+          <div id="filterEmpty" class="filter-empty hidden"></div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/curve.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
