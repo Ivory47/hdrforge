@@ -1,13 +1,15 @@
 # Builds HDRForge.exe (one file) and puts it in the repository's top folder.
 # PyInstaller is a build-time tool only; it goes into src\.venv-build, never into the app.
 #
-#   .\src\build.ps1               # release build (asks for Administrator when started)
-#   .\src\build.ps1 -NoAdmin      # test build without the UAC manifest (live apply won't work);
-#                                 # written to src\dist\ only, the top-folder exe is left alone
+#   .\src\build.ps1               # release build, copied to the top folder
+#   .\src\build.ps1 -Test         # test build in src\dist\ only, the top-folder exe is left alone
+#
+# No --uac-admin manifest: hdrforge.py asks for Administrator itself on start (an unsigned exe
+# that demands admin in its manifest gets more antivirus false positives).
 #   .\src\build.ps1 -SkipTests
 
 param(
-    [switch]$NoAdmin,
+    [Alias("NoAdmin")][switch]$Test,
     [switch]$SkipTests
 )
 
@@ -85,13 +87,12 @@ VSVersionInfo(
         "--workpath", "build",
         "--specpath", "build"
     )
-    if (-not $NoAdmin) { $pyiArgs += "--uac-admin" }   # live apply writes to the system color folder
     if (Test-Path "$src\assets\HDRForge.ico") { $pyiArgs += @("--icon", "$src\assets\HDRForge.ico") }
 
     & $py -m PyInstaller @pyiArgs hdrforge.py
     if ($LASTEXITCODE) { throw "PyInstaller failed" }
 
-    if ($NoAdmin) {
+    if ($Test) {
         Write-Host "Built test exe: $src\dist\HDRForge.exe"
     } else {
         # Stop, so a running HDRForge.exe that locks the file fails the build instead of passing.
