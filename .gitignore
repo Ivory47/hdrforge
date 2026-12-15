@@ -4,7 +4,7 @@ Thumbs.db
 __pycache__/
 # Local data when run from source (the app keeps its own in %LOCALAPPDATA%\HDRForge)
 cache/
-**/presets/.history/
+**/presets/
 **/profiles/*.icm
 settings.json
 settings.tmp
