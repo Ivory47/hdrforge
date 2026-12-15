@@ -25,8 +25,45 @@ try {
         python -m venv $venv
         if ($LASTEXITCODE) { throw "Could not create $venv" }
     }
-    & $py -m pip install --quiet --disable-pip-version-check --upgrade "pyinstaller>=6.10,<7"
-    if ($LASTEXITCODE) { throw "pip install pyinstaller failed" }
+    # Compile PyInstaller's bootloader from source (needs MSVC) instead of using the prebuilt
+    # one: the prebuilt bootloader is shared by every PyInstaller exe, malware included, so
+    # antivirus engines flag it. A marker in the venv says this venv already has a compiled one.
+    $marker = Join-Path $venv "bootloader-compiled"
+    if (-not (Test-Path $marker)) {
+        $env:PYINSTALLER_COMPILE_BOOTLOADER = "1"
+        & $py -m pip install --disable-pip-version-check --force-reinstall --no-cache-dir `
+            --no-binary pyinstaller "pyinstaller>=6.10,<7"
+        Remove-Item Env:PYINSTALLER_COMPILE_BOOTLOADER
+        if ($LASTEXITCODE) { throw "pip install pyinstaller (bootloader build) failed" }
+        Set-Content $marker "compiled" -Encoding ascii
+    }
+
+    # Version resource (file properties). Version comes from the newest v* tag.
+    $tag = (git describe --tags --abbrev=0 --match "v*" 2>$null)
+    if (-not $tag) { $tag = "v0.0.0" }
+    $n = @(($tag.TrimStart("v") -split "[.-]")[0..2] | ForEach-Object { [int]("0$_" -replace "\D", "") })
+    while ($n.Count -lt 3) { $n += 0 }
+    $ver = "$($n[0]).$($n[1]).$($n[2]).0"
+    New-Item -ItemType Directory -Force build | Out-Null
+    $versionFile = Join-Path $src "build\version_info.txt"
+    @"
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=($($n[0]), $($n[1]), $($n[2]), 0), prodvers=($($n[0]), $($n[1]), $($n[2]), 0),
+    mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('040904B0', [
+      StringStruct('CompanyName', 'HDRForge'),
+      StringStruct('FileDescription', 'HDRForge - Windows HDR display profile editor'),
+      StringStruct('FileVersion', '$ver'),
+      StringStruct('InternalName', 'HDRForge'),
+      StringStruct('LegalCopyright', 'GPL-3.0'),
+      StringStruct('OriginalFilename', 'HDRForge.exe'),
+      StringStruct('ProductName', 'HDRForge'),
+      StringStruct('ProductVersion', '$ver')])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"@ | Set-Content $versionFile -Encoding utf8
 
     if (-not $SkipTests) {
         & $py test_mhc2.py
@@ -38,6 +75,8 @@ try {
         "--name", "HDRForge",
         "--onefile",         # a single exe that sits in the top folder of the repository
         "--windowed",        # no console window
+        "--noupx",           # UPX-packed exes are flagged far more often
+        "--version-file", $versionFile,
         "--add-data", "$src\static;static",   # absolute: relative paths resolve from --specpath
         "--exclude-module", "tkinter",
         "--exclude-module", "unittest",
@@ -55,7 +94,8 @@ try {
     if ($NoAdmin) {
         Write-Host "Built test exe: $src\dist\HDRForge.exe"
     } else {
-        Copy-Item "dist\HDRForge.exe" (Join-Path $root "HDRForge.exe") -Force
+        # Stop, so a running HDRForge.exe that locks the file fails the build instead of passing.
+        Copy-Item "dist\HDRForge.exe" (Join-Path $root "HDRForge.exe") -Force -ErrorAction Stop
         Write-Host "Built $root\HDRForge.exe"
     }
 } finally {
