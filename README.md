@@ -9,9 +9,8 @@ and Windows applies it everywhere: games, videos, desktop.
 
 ## Install
 
-1. Download the `.zip` from [Releases](../../releases/latest).
-2. Unzip it anywhere.
-3. Run **`HDRForge.exe`** and click **Yes** on the Administrator prompt.
+1. Download **`HDRForge.exe`** from [Releases](../../releases/latest).
+2. Run it and click **Yes** on the Administrator prompt.
 
 > Windows SmartScreen may warn the first time: **More info → Run anyway**.
 
