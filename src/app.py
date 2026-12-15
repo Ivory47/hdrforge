@@ -557,6 +557,11 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(icc_bytes)
             return
 
+        if path in ("/api/apply", "/api/install_named", "/api/reset_display") and not win_display.is_admin():
+            # Checked first, so the message says why instead of a Windows error code.
+            self._send_json({"ok": False, "needs_admin": True, "error": win_display.NOT_ADMIN_ERROR})
+            return
+
         if path == "/api/apply":
             display_id = data.get("display_id")
             if not display_id:

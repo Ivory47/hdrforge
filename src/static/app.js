@@ -440,7 +440,7 @@
         scheduleSave();
       } else {
         lastFailedKey = key; // don't retry the same settings until something changes
-        toast(data.error || "Failed to apply profile.", true);
+        toast(data.error || "Failed to apply profile.", true, data.needs_admin ? 9000 : 3500);
       }
     } catch (e) {
       lastFailedKey = key;
@@ -1577,7 +1577,7 @@
           lastFailedKey = null;
           scheduleSave();
           toast(data.message);
-        } else toast(data.error || "Install failed.", true);
+        } else toast(data.error || "Install failed.", true, data.needs_admin ? 9000 : 3500);
       } catch (e) {
         toast(`Install failed: ${e}`, true);
       } finally {
@@ -1623,7 +1623,7 @@
         scheduleSave();
         updateApplyState();
       }
-      toast(data.ok ? data.message : data.error, !data.ok);
+      toast(data.ok ? data.message : data.error, !data.ok, data.needs_admin ? 9000 : 3500);
     });
 
     $("autoApply").addEventListener("change", () => {

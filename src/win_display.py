@@ -246,6 +246,23 @@ def list_displays() -> List[Dict]:
 # ---------------------------------------------------------------------------
 # Live Profile Install & Association (mscms.dll)
 # ---------------------------------------------------------------------------
+NOT_ADMIN_ERROR = (
+    "HDRForge isn't running as Administrator, so Windows won't let it apply profiles. "
+    "Close HDRForge, open it again and click Yes when Windows asks for permission. "
+    "(Export .icm still works without it.)"
+)
+
+
+def is_admin() -> bool:
+    """True when this process runs elevated (installing to the system color folder needs it)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return True  # can't tell: let Windows decide
+
+
 def _get_mscms():
     mscms = ctypes.WinDLL("mscms.dll")
 
@@ -389,8 +406,8 @@ def apply_hdr_profile(
                     "saved_path": str(staged_path),
                     "error": (
                         "Windows denied installing the profile to System32\\spool\\drivers\\color. "
-                        "Either run this app as Administrator for 1-click Live Apply, or click "
-                        "'Download .icm' and add it via Windows Settings -> Display -> Color profile."
+                        "Run HDRForge as Administrator, or click 'Export .icm' and add it via "
+                        "Windows Settings -> Display -> Color profile."
                     ),
                 }
             if not _file_matches(installed_path, icc_bytes):

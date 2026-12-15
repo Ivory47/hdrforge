@@ -14,8 +14,13 @@ and Windows applies it everywhere: games, videos, desktop.
 
 > Windows SmartScreen may warn the first time: **More info → Run anyway**.
 
-Needs Windows 10/11 with **HDR turned on**. Nothing to install, nothing runs in the
-background after you close it.
+**Needs:**
+
+- Windows 10/11 with **HDR turned on**
+- **Microsoft Edge** (comes with Windows). HDRForge opens in an Edge window, because Edge
+  can show the HDR test patterns.
+
+Nothing to install, nothing runs in the background after you close it.
 
 ## What it fixes
 
