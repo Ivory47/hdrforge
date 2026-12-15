@@ -835,9 +835,12 @@ def test_heartbeat_ends_app_when_window_goes_away():
     hb = desktop.Heartbeat(timeout=20, startup=90, grace=5, clock=lambda: now[0])
     now[0] = 89
     assert not hb.expired(), "first page load gets the startup time"
+    assert not hb.seen(), "run() keeps waiting when Edge exits before this (e.g. Edge de-elevating itself)"
     now[0] = 91
     assert hb.expired(), "no window ever pinged"
+    assert "never loaded" in hb.describe()
     hb.beat()
+    assert hb.seen()
     now[0] = 110
     assert not hb.expired()
     now[0] = 112
@@ -852,6 +855,7 @@ def test_heartbeat_ends_app_when_window_goes_away():
     hb.bye()
     now[0] = 136
     assert hb.expired(), "closed"
+    assert "window closed" in hb.describe()
 
 
 def test_app_mode_paths_and_picker_command():
@@ -896,6 +900,8 @@ def test_app_mode_server_exits_when_page_says_bye():
             urllib.request.urlopen(urllib.request.Request(f"{base}/api/bye", data=b"", method="POST")).close()
             assert proc.wait(timeout=15) == 0, "server kept running after the window closed"
             assert not info.exists() and Path(tmp, "presets").is_dir()
+            log = Path(tmp, "hdrforge.log").read_text(encoding="utf-8")
+            assert "start:" in log and "stopping: window closed" in log and log.rstrip().endswith("stopped"), log
         finally:
             if proc.poll() is None:
                 proc.kill()

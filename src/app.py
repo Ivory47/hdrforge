@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 import webbrowser
 from http import HTTPStatus
@@ -38,6 +39,15 @@ import icc_import
 import win_display
 from mhc2_icc import COLOR_SPACE_PRESETS, ProfileConfig, build_icc_profile, live_description, sample_curve_preview
 from win_display import LIVE_PREFIXES, apply_hdr_profile, display_at, list_displays, remove_live_profiles
+
+try:  # app mode logs to %LOCALAPPDATA%\\HDRForge\\hdrforge.log; a no-op until desktop.start_log runs
+    from desktop import log
+except Exception:  # noqa: BLE001  (desktop.py needs ctypes.wintypes)
+    def log(msg: str) -> None:
+        pass
+
+# POSTs too frequent to log on success (failures are always logged)
+QUIET_POSTS = {"/api/preview", "/api/settings", "/api/bye", "/api/client_log"}
 
 # Source folder (in the packaged exe: the bundle folder, which may be read-only)
 BASE_DIR = Path(__file__).resolve().parent
@@ -246,6 +256,7 @@ def pick_screen_pixel(radius=0, delay=0) -> dict:
     except (TypeError, ValueError):
         radius, delay = 0, 0.0
     cancel_pick()
+    log(f"pixel picker: start (radius {radius}, delay {delay:g} s)")
     proc = subprocess.Popen(
         pick_command(radius, delay),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -258,6 +269,7 @@ def pick_screen_pixel(radius=0, delay=0) -> dict:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.communicate()
+        log("pixel picker: timed out")
         return {"ok": False, "error": "Screen capture timed out."}
     finally:
         with _pick_lock:
@@ -267,10 +279,14 @@ def pick_screen_pixel(radius=0, delay=0) -> dict:
             # Killed (cancel / timeout) before it could put the user's cursors back
             hdr_capture.restore_cursors()
     if proc.returncode and not out.strip():
+        log(f"pixel picker: cancelled (exit {proc.returncode})")
         return {"ok": False, "cancelled": True, "error": "Pick cancelled."}
     try:
-        return json.loads(out.strip().splitlines()[-1])
+        result = json.loads(out.strip().splitlines()[-1])
+        log(f"pixel picker: exit {proc.returncode}, ok {result.get('ok')}")
+        return result
     except (ValueError, IndexError):
+        log(f"pixel picker: failed (exit {proc.returncode}): {(err or '').strip()[-2000:]}")
         return {"ok": False, "error": f"Screen capture failed: {(err or '').strip()[-300:]}"}
 
 
@@ -375,7 +391,48 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
         # Keep console output clean
         pass
 
+    def log_error(self, format: str, *args) -> None:  # noqa: A002
+        # send_error (404 etc.) and malformed requests
+        log(f"http {self.command or '?'} {getattr(self, 'path', '?')}: {format % args}")
+
+    def do_GET(self) -> None:
+        self._dispatch(self._do_get)
+
+    def do_POST(self) -> None:
+        self._dispatch(self._do_post)
+
+    def _dispatch(self, handler) -> None:
+        """Run a request; log the actions that change things, failures and crashes."""
+        self._api = urlparse(self.path).path
+        self._t0 = time.monotonic()
+        try:
+            handler()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # the page went away (reload/close) mid-request
+        except Exception:  # noqa: BLE001
+            log(f"{self.command} {self._api} crashed:\n{traceback.format_exc().rstrip()}")
+            try:
+                self._send_json({"ok": False, "error": "Internal error (see hdrforge.log)."},
+                                HTTPStatus.INTERNAL_SERVER_ERROR)
+            except OSError:
+                pass
+
+    def _log_result(self, payload: dict, status: int) -> None:
+        api = getattr(self, "_api", "")
+        if not api.startswith("/api/"):
+            return
+        failed = status >= 400 or payload.get("ok") is False
+        if not failed and (self.command != "POST" or api in QUIET_POSTS):
+            return
+        ms = (time.monotonic() - getattr(self, "_t0", time.monotonic())) * 1000
+        info = payload.get("error") if failed else payload.get("message", "ok")
+        extra = {k: payload[k] for k in ("profile_name", "scope", "installed_path", "removed", "needs_admin",
+                                          "cancelled") if payload.get(k) not in (None, "", [], False)}
+        log(f"{self.command} {api} -> {'FAILED ' + str(int(status)) if failed else 'ok'} ({ms:.0f} ms): "
+            f"{info}{' ' + json.dumps(extra) if extra else ''}")
+
     def _send_json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
+        self._log_result(payload, status)
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -389,13 +446,16 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length > 0 else b"{}"
         return json.loads(body.decode("utf-8"))
 
-    def do_GET(self) -> None:
+    def _do_get(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
 
         if path == "/api/init":
             displays = list_displays()
             settings = load_settings()
+            log(f"page loaded (/api/init): admin {win_display.is_admin()}, displays: " + "; ".join(
+                f"{d.get('friendly_name') or d.get('id')} (hdr {d.get('hdr')}, sdr white {d.get('sdr_white_nits')}, "
+                f"peak {d.get('peak_nits')})" for d in displays) if displays else "page loaded (/api/init): no displays found")
             self._send_json(
                 {
                     "boot_id": BOOT_ID,
@@ -520,7 +580,7 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_POST(self) -> None:
+    def _do_post(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
 
@@ -529,6 +589,18 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
             heartbeat = getattr(self.server, "heartbeat", None)
             if heartbeat:
                 heartbeat.bye()
+            log("page said bye (closing or reloading)")
+            self._send_json({"ok": True})
+            return
+
+        if path == "/api/client_log":
+            # JavaScript errors from the page (the app window has no visible console)
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 8192)
+                text = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else ""
+            except (ValueError, OSError):
+                text = ""
+            log(f"page error: {text[:4000]}")
             self._send_json({"ok": True})
             return
 

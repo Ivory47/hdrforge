@@ -1704,6 +1704,15 @@
     $("btnReload").classList.add("hidden");
     setInterval(() => fetch("/api/ping", { cache: "no-store" }).catch(() => {}), 2000);
     window.addEventListener("pagehide", () => navigator.sendBeacon("/api/bye"));
+    // The app window has no visible console: send script errors to hdrforge.log (first 20)
+    let reported = 0;
+    const report = (text) => {
+      if (reported++ < 20) navigator.sendBeacon("/api/client_log", String(text).slice(0, 4000));
+    };
+    window.addEventListener("error", (e) =>
+      report(`${e.message} at ${e.filename}:${e.lineno}:${e.colno}${e.error?.stack ? "\n" + e.error.stack : ""}`));
+    window.addEventListener("unhandledrejection", (e) =>
+      report(`unhandled promise rejection: ${e.reason?.stack || e.reason}`));
   }
 
   // ---------------------------------------------------------------------------

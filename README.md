@@ -79,6 +79,7 @@ Something wrong? **Revert** puts your display back to normal.
 
 - No colorimeter support: you adjust by eye.
 - Settings and presets live in `%LOCALAPPDATA%\HDRForge`.
+- If the app closes by itself, `%LOCALAPPDATA%\HDRForge\hdrforge.log` says why (start-up, Administrator prompt, the Edge window, errors).
 
 ## For developers
 

@@ -11,12 +11,15 @@ App mode: HDRForge as a desktop app (what the packaged HDRForge.exe runs).
 - Nothing is left running: this process puts itself in a Windows job object that kills
   every process it started (Edge, the pixel picker) when it exits, even after a crash.
 - Only one copy runs; starting it again opens another window on the running one.
+- It logs start, elevation, the Edge window and why it stopped (plus any traceback) to
+  %LOCALAPPDATA%\\HDRForge\\hdrforge.log, since the windowed exe has no console.
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes
+import faulthandler
 import json
 import os
 import shutil
@@ -24,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import webbrowser
 from ctypes import wintypes as wt
 from http.server import ThreadingHTTPServer
@@ -60,6 +64,21 @@ class Heartbeat:
         with self._lock:
             self._bye = self.clock()
 
+    def seen(self) -> bool:
+        """True once the page has pinged at least once."""
+        with self._lock:
+            return self._last is not None
+
+    def describe(self) -> str:
+        """Why expired() is true (for the log)."""
+        with self._lock:
+            now = self.clock()
+            if self._bye is not None and (self._last is None or self._bye >= self._last):
+                return f"window closed (bye {now - self._bye:.1f} s ago, no ping since)"
+            if self._last is None:
+                return f"page never loaded (no ping in {now - self._start:.0f} s)"
+            return f"no ping for {now - self._last:.0f} s"
+
     def expired(self) -> bool:
         with self._lock:
             now = self.clock()
@@ -76,6 +95,94 @@ class Heartbeat:
 def default_data_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(base) / APP_NAME
+
+
+def data_dir_from_argv(argv) -> Path:
+    """The --data-dir given on the command line, else the default (before full arg parsing)."""
+    for i, a in enumerate(argv):
+        if a == "--data-dir" and i + 1 < len(argv):
+            return Path(argv[i + 1]).resolve()
+        if a.startswith("--data-dir="):
+            return Path(a.split("=", 1)[1]).resolve()
+    return default_data_dir()
+
+
+# ---------------------------------------------------------------------------
+# Log file (the windowed exe has no console, so this is the only trace of a crash)
+# ---------------------------------------------------------------------------
+LOG_NAME = "hdrforge.log"
+LOG_MAX_BYTES = 512 * 1024  # then it moves to hdrforge.old.log and starts again
+_log_file = None
+
+
+def log(msg: str) -> None:
+    if _log_file is None:
+        return
+    try:
+        _log_file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{os.getpid()}] {msg}\n")
+        _log_file.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def app_version() -> str:
+    """Version of the running exe (its version resource) and its build time, or "source"."""
+    if not getattr(sys, "frozen", False):
+        return "source"
+    exe = sys.executable
+    when = ""
+    try:
+        when = ", built " + time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(exe)))
+    except OSError:
+        pass
+    try:
+        ver = ctypes.WinDLL("version")
+        size = ver.GetFileVersionInfoSizeW(exe, None)
+        buf = ctypes.create_string_buffer(size)
+        ptr, n = ctypes.c_void_p(), wt.UINT()
+        if size and ver.GetFileVersionInfoW(exe, 0, size, buf) and \
+                ver.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(n)) and n.value >= 16:
+            ms, ls = ctypes.cast(ptr, ctypes.POINTER(wt.DWORD))[2:4]  # dwFileVersionMS, LS
+            return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}{when}"
+    except (AttributeError, OSError):
+        pass
+    return "unknown" + when
+
+
+def start_log(data_dir: Path) -> Optional[Path]:
+    """Append to <data_dir>/hdrforge.log; route uncaught exceptions and hard crashes there too."""
+    global _log_file
+    if _log_file is not None:
+        return Path(_log_file.name)
+    path = data_dir / LOG_NAME
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and path.stat().st_size > LOG_MAX_BYTES:
+            try:
+                os.replace(path, data_dir / "hdrforge.old.log")
+            except OSError:
+                pass  # another HDRForge process has it open
+        _log_file = open(path, "a", encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if sys.stderr is None:  # windowed exe: http.server errors and warnings go to stderr
+        sys.stderr = _log_file
+    try:
+        faulthandler.enable(_log_file)  # native crashes (ctypes) leave a stack trace
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+    def _hook(exc_type, exc, tb, where="main thread"):
+        log(f"uncaught exception in {where}:\n" + "".join(traceback.format_exception(exc_type, exc, tb)).rstrip())
+    prev_hook = sys.excepthook
+
+    def excepthook(exc_type, exc, tb):
+        _hook(exc_type, exc, tb)
+        prev_hook(exc_type, exc, tb)
+    sys.excepthook = excepthook
+    threading.excepthook = lambda a: _hook(a.exc_type, a.exc_value, a.exc_traceback,
+                                           f"thread {a.thread.name if a.thread else '?'}")
+    return path
 
 
 def find_edge() -> Optional[str]:
@@ -233,10 +340,15 @@ def open_window(url: str, data_dir: Path) -> Optional[subprocess.Popen]:
     edge = find_edge()
     if edge:
         try:
-            return subprocess.Popen(edge_command(edge, url, data_dir / EDGE_PROFILE),
+            proc = subprocess.Popen(edge_command(edge, url, data_dir / EDGE_PROFILE),
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
+            log(f"opened Edge window: {edge} (pid {proc.pid}) -> {url}")
+            return proc
+        except OSError as exc:
+            log(f"could not start Edge ({edge}): {exc}")
+    else:
+        log("Edge not found")
+    log(f"opening {url} in the default browser")
     webbrowser.open(url)
     return None
 
@@ -262,12 +374,14 @@ def run(argv=None) -> int:
     data_dir = Path(args.data_dir).resolve() if args.data_dir else default_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
 
+    start_log(data_dir)
     if not acquire_single_instance(instance_mutex_name(data_dir)):
         # Already running: open another window on it and leave.
         try:
             port = int(json.loads(_instance_file(data_dir).read_text(encoding="utf-8"))["port"])
         except (OSError, ValueError, KeyError, TypeError):
             port = args.port
+        log(f"already running on port {port}: opening another window and exiting")
         if not args.no_window:
             open_window(f"http://127.0.0.1:{port}", data_dir)
         return 0
@@ -282,6 +396,7 @@ def run(argv=None) -> int:
         server = ThreadingHTTPServer(("127.0.0.1", 0), app.HDRForgeHandler)
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}"
+    log(f"serving {url}, data in {data_dir}")
     server.supervised = False
     server.restart_requested = False
     _instance_file(data_dir).write_text(json.dumps({"port": port, "pid": os.getpid()}), encoding="utf-8")
@@ -295,16 +410,31 @@ def run(argv=None) -> int:
     if proc is None and not args.no_window:
         server.heartbeat.timeout = BROWSER_PING_TIMEOUT_S  # fell back to the default browser
     parent_gone = onefile_parent_watch()
+    seen_logged = False
     try:
         while not server.heartbeat.expired() and not (parent_gone and parent_gone()):
+            if not seen_logged and server.heartbeat.seen():
+                seen_logged = True
+                log("page is pinging: window open")
             if proc is not None and proc.poll() is not None:
-                # Edge exited. Normally that's the window closing; if it handed the window to
-                # another Edge process the pings go on and the heartbeat keeps us running.
-                proc = None
-                server.heartbeat.bye()
+                # Edge exited. Normally that's the window closing. But Edge started as
+                # Administrator restarts itself without admin and exits at once, and Edge can
+                # hand the window to another Edge process: then the page has not loaded yet,
+                # so wait for its pings (the startup timeout) instead of closing now.
+                code, proc = proc.returncode, None
+                if server.heartbeat.seen():
+                    log(f"Edge exited (code {code})")
+                    server.heartbeat.bye()
+                else:
+                    log(f"Edge exited (code {code}) before the page loaded: it probably handed the "
+                        f"window to another Edge process; waiting for the page")
             time.sleep(0.5)
+        if parent_gone and parent_gone():
+            log("stopping: the exe's unpacker process is gone")
+        else:
+            log(f"stopping: {server.heartbeat.describe()}")
     except KeyboardInterrupt:
-        pass
+        log("stopping: Ctrl+C")
     finally:
         server.shutdown()
         server.server_close()
@@ -314,4 +444,5 @@ def run(argv=None) -> int:
             _instance_file(data_dir).unlink(missing_ok=True)
         except OSError:
             pass
+        log("stopped")
     return 0  # exiting closes the job: any Edge process still around is ended with us
