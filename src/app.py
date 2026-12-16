@@ -500,6 +500,22 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if path == "/api/hdr/dither.png":
+            # Physical brightness reference for the near-black calibration: lit/black pixel pattern
+            q = parse_qs(parsed.query)
+            nits, duty, block, w, h = hdr_png.parse_floats(
+                [q.get(k, [d])[0] for k, d in (("nits", "0"), ("duty", "0.5"), ("block", "2"), ("w", "480"), ("h", "480"))],
+                5, 0.0)
+            body = hdr_png.dither(max(0.0, min(10000.0, nits)), duty, int(block or 2), int(w or 480), int(h or 480),
+                                  sdr_white=q.get("sdr", [None])[0])
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=3600")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path == "/api/hdr/caps":
             self._send_json({"video": bool(hdr_video.find_ffmpeg())})
             return

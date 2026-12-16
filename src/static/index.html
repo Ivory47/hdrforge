@@ -68,6 +68,7 @@
           <button class="tab active" data-view="full">PQ curve</button>
           <button class="tab" data-view="near_black">Near-black<span class="nb-range wide-only"> (0&ndash;15 nits)</span></button>
           <button class="tab" data-view="cie">Gamut<span class="wide-only"> &amp; matrix</span></button>
+          <button class="tab" data-view="calibrate">Calibrate</button>
           <button class="tab" data-view="patterns"><span class="wide-only">Test p</span><span class="narrow-only">P</span>atterns</button>
           <button class="tab" data-view="profiles">Profiles</button>
         </div>
@@ -143,6 +144,42 @@
         </div>
         <div id="patternsOnlyNote" class="pattern-note hidden">Patterns only. Adjust settings in the main window; applied profiles update this view automatically.</div>
         <div id="patternStage" class="pattern-stage"></div>
+      </div>
+
+      <div class="patterns-wrap hidden" id="calibrateWrap">
+        <div class="pattern-controls">
+          <span id="calTarget">Near-black tools. They change the curve and apply it live (needs Administrator).</span>
+          <span id="calApplyState" class="cal-apply-state"></span>
+        </div>
+        <div class="pattern-stage cal-stage-box">
+          <div class="pattern-block">
+            <div class="pattern-title">Fix a jump</div>
+            <div class="pattern-note">Click the first bar that is clearly brighter than it should be next to the bar on its left (or click the ramp where it jumps). That level and everything darker is pulled down, fading back to normal a few steps higher, and applied right away. Repeat until the steps look even. Ctrl+Z undoes a click.</div>
+            <div class="cal-row">
+              <div class="segmented" id="calRange" title="Brightness range of the bars">
+                <button data-top="1">0&ndash;1 nits</button>
+                <button data-top="5" class="active">0&ndash;5 nits</button>
+                <button data-top="25">0&ndash;25 nits</button>
+              </div>
+              <div class="segmented" id="calDir">
+                <button data-dir="-1" class="active" title="The bar you click looks too bright: darken it and the levels below">Too bright</button>
+                <button data-dir="1" title="The bar you click looks the same as the one on its left: brighten it and the levels below">Merged / too dark</button>
+              </div>
+              <div class="segmented" id="calAmount" title="How much one click changes">
+                <button data-amount="0.08">Fine</button>
+                <button data-amount="0.15" class="active">Normal</button>
+                <button data-amount="0.3">Coarse</button>
+              </div>
+            </div>
+            <div id="calBars" class="cal-bars"></div>
+            <div id="calRamp" class="ramp cal-ramp"></div>
+          </div>
+          <div class="pattern-block">
+            <div class="pattern-title">Measure near-black (about 2 minutes)</div>
+            <div class="pattern-note">Full screen, step by step: make a solid square blend into a fine pattern of lit and black pixels around it. That pattern's brightness is exact on an OLED (black pixels give no light), so your answers show how bright each dark level really is on this panel. The curve is then solved from them: shadow sliders are reset and points are set below 100 nits.</div>
+            <button id="btnCalStart" class="btn btn-secondary">Start measuring</button>
+          </div>
+        </div>
       </div>
 
       <div class="status-strip">
@@ -299,9 +336,36 @@
     </aside>
   </main>
 
+  <div id="calWizard" class="cal-wizard hidden" tabindex="-1">
+    <img id="calRef" class="cal-ref" alt="" />
+    <img id="calPatch" class="cal-patch" alt="" />
+    <div class="cal-hud" id="calHud">
+      <div class="cal-step" id="calStep"></div>
+      <div class="cal-hint">&uarr; / &darr; until the middle square vanishes into the pattern around it (Shift = finer). Step back or squint so the pattern looks smooth. Enter when they match.</div>
+      <div class="cal-buttons">
+        <button class="btn btn-ghost" data-cal="down">Darker</button>
+        <button class="btn btn-ghost" data-cal="up">Brighter</button>
+        <button class="btn btn-secondary" data-cal="ok">They match</button>
+        <button class="btn btn-ghost" data-cal="finish" title="Too dark to judge: stop here and use the levels measured so far">Can't tell, finish</button>
+        <button class="btn btn-ghost" data-cal="back">Back</button>
+        <button class="btn btn-ghost" data-cal="cancel">Cancel</button>
+      </div>
+    </div>
+    <div class="cal-result hidden" id="calResult">
+      <div class="pattern-title">Measured</div>
+      <table class="cal-table"><thead><tr><th>Real level</th><th>Sent for it</th><th></th></tr></thead><tbody id="calResultBody"></tbody></table>
+      <div class="pattern-note" id="calResultNote"></div>
+      <div class="cal-buttons">
+        <button class="btn btn-primary" data-cal="apply">Use this curve</button>
+        <button class="btn btn-ghost" data-cal="cancel">Discard</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
   <script src="/curve.js"></script>
+  <script src="/calibrate.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

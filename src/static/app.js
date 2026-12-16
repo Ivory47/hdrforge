@@ -406,6 +406,7 @@
   }
 
   function updateApplyState() {
+    updateCalState();
     if (applying) return setPill("Applying…", "busy");
     if (!$("displaySelect").value) return setPill("No display", "idle");
     const key = applyKey();
@@ -1262,6 +1263,258 @@
     setInterval(recheck, 3000);
   }
 
+  // ---------------------------------------------------------------------------
+  // Calibrate tab: near-black tools (math in static/calibrate.js)
+  // ---------------------------------------------------------------------------
+  const K = window.HDRCalibrate;
+  const CAL_BARS = 16;
+  const calOpt = { top: 5, dir: -1, amount: 0.15 };
+  let calMarkNits = null; // level of the last click, outlined so the next one is easy to compare
+  const calSdr = () => {
+    const sdr = patternTarget && patternTarget.sdr_white_nits;
+    return sdr ? `&sdr=${+sdr.toFixed(2)}` : "";
+  };
+  const fmtLevel = (n) => (n === 0 ? "0" : n < 0.1 ? n.toFixed(3) : n < 1 ? n.toFixed(2) : n < 10 ? n.toFixed(1) : n.toFixed(0));
+  const calLevels = () => Array.from({ length: CAL_BARS }, (_, i) => C.pqToNits((i / (CAL_BARS - 1)) * C.nitsToPq(calOpt.top)));
+
+  function renderCalibrate() {
+    const bars = $("calBars"), ramp = $("calRamp");
+    bars.innerHTML = "";
+    ramp.innerHTML = "";
+    if (isFirefox) {
+      $("calTarget").textContent = "Firefox can't show HDR images. Open HDRForge in Edge or Chrome to use these tools.";
+      return;
+    }
+    const t = patternTarget;
+    $("calTarget").textContent = t && t.hdr === false
+      ? `This window is on ${t.label}, which isn't in HDR mode. Move it to the HDR monitor you are calibrating.`
+      : "Near-black tools for the monitor this window is on. They change the curve and apply it live (needs Administrator).";
+    const levels = calLevels();
+    bars.style.gridTemplateColumns = `repeat(${CAL_BARS}, 1fr)`;
+    levels.forEach((n, i) => {
+      const cell = document.createElement("div");
+      cell.className = "cal-bar";
+      cell.dataset.nits = n;
+      cell.title = i ? `${fmtLevel(n)} nits: click if the jump is here` : "Black";
+      if (calMarkNits !== null && Math.abs(n - calMarkNits) < 1e-9) cell.classList.add("marked");
+      const img = document.createElement("img");
+      img.className = "hdr";
+      img.src = `/api/hdr/solid.png?c=${n},${n},${n}${calSdr()}`;
+      const lbl = document.createElement("span");
+      lbl.textContent = fmtLevel(n);
+      cell.append(img, lbl);
+      bars.append(cell);
+    });
+    const img = document.createElement("img");
+    img.className = "hdr";
+    img.src = `/api/hdr/ramp.png?from=0&to=${calOpt.top}&w=1600${calSdr()}`;
+    const scale = document.createElement("div");
+    scale.className = "ramp-scale";
+    scale.innerHTML = `<span>0</span><span>${calOpt.top} nits</span>`;
+    ramp.append(img, scale);
+    if (calMarkNits !== null && calMarkNits <= calOpt.top) {
+      const mark = document.createElement("div");
+      mark.className = "cal-mark";
+      mark.style.left = `${(100 * C.nitsToPq(calMarkNits)) / C.nitsToPq(calOpt.top)}%`;
+      ramp.append(mark);
+    }
+    updateCalState();
+  }
+
+  function updateCalState() {
+    const el = $("calApplyState");
+    if (!el) return;
+    const key = applyKey();
+    const [text, cls] = applying ? ["Applying…", ""]
+      : key === lastAppliedKey ? ["Applied ✓", "ok"]
+      : key === lastFailedKey ? ["Apply failed", "err"]
+      : ["Not applied", ""];
+    el.textContent = text;
+    el.className = `cal-apply-state ${cls}`;
+  }
+
+  // Apply the editor's settings now (after an apply that is still running)
+  let calApplyRun = 0;
+  async function calApply() {
+    const run = ++calApplyRun;
+    while (applying) await sleep(100);
+    if (run !== calApplyRun || applyKey() === lastAppliedKey) return;
+    await doApply(true);
+    updateCalState();
+  }
+
+  function calFixAt(nits) {
+    if (!(nits > 0.0005)) return toast("Click a level above black.", false, 1800);
+    const next = K.fixJump(getConfig(), nits, { amount: calOpt.amount, dir: calOpt.dir });
+    controlPoints = next.control_points.map((p) => p.slice());
+    selectedIdx = -1;
+    calMarkNits = nits;
+    onChange();
+    commitHistory();
+    renderCalibrate();
+    calApply();
+  }
+
+  // --- Measurement wizard (VISUAL_CALIBRATION.md): match a solid patch to a lit/black pixel pattern
+  const WIZ = { anchor: 100, block: 2, size: 480, patch: 160, steps: 11 };
+  let wiz = null; // { cfg, matches: [{input, actual}], value, target, refInput }
+  const wizMeasuring = () => wiz && !$("calHud").classList.contains("hidden");
+
+  async function startWizard() {
+    if (isFirefox) return toast("The measurement needs Edge or Chrome (HDR images).", true, 6000);
+    await refreshPatternTarget();
+    if (!patternTarget || patternTarget.hdr === false) return toast("Move this window to the HDR monitor you are calibrating first.", true, 6000);
+    if (C.makeCurve(getConfig())(0) > 0) {
+      return toast("Set Black floor offset to 0 or below first: the pattern's black pixels must stay black.", true, 7000);
+    }
+    if (applyKey() !== lastAppliedKey) {
+      toast("Applying the current settings first, so the measurement knows which curve is active…", false, 3000);
+      await calApply();
+      if (applyKey() !== lastAppliedKey) return; // doApply said why
+    }
+    wiz = { cfg: getConfig(), matches: [] };
+    const el = $("calWizard");
+    el.classList.remove("hidden");
+    $("calHud").classList.remove("hidden");
+    $("calResult").classList.add("hidden");
+    el.focus();
+    try { await el.requestFullscreen?.(); } catch { /* the fixed overlay covers the window anyway */ }
+    wizStep();
+  }
+
+  function wizLayout() {
+    const dpr = window.devicePixelRatio || 1;
+    const S = WIZ.size, P = WIZ.patch;
+    // Whole device pixels, so the pattern is shown 1:1 and never resampled
+    const left = Math.round((window.innerWidth * dpr - S) / 2);
+    const top = Math.round((window.innerHeight * dpr - S) / 2 - 40 * dpr);
+    const px = (v) => `${v / dpr}px`;
+    Object.assign($("calRef").style, { left: px(left), top: px(top), width: px(S), height: px(S) });
+    const off = (S - P) / 2;
+    Object.assign($("calPatch").style, { left: px(left + off), top: px(top + off), width: px(P), height: px(P) });
+  }
+
+  function wizStep(resumeValue) {
+    const prev = wiz.matches[wiz.matches.length - 1];
+    wiz.refInput = prev ? prev.input : WIZ.anchor;
+    wiz.target = (prev ? prev.actual : WIZ.anchor) / 2;
+    // Start where the last step's ratio predicts, so most steps need only a few presses
+    wiz.value = resumeValue ?? wiz.target * (prev ? prev.input / prev.actual : 1);
+    $("calStep").textContent = `Step ${wiz.matches.length + 1} of ${WIZ.steps}`;
+    wizLayout();
+    wizImages(true);
+    $("calRef").src = `/api/hdr/dither.png?nits=${+wiz.refInput.toPrecision(6)}&duty=0.5&block=${WIZ.block}`
+      + `&w=${WIZ.size}&h=${WIZ.size}${calSdr()}`;
+    wizPatch();
+  }
+
+  function wizImages(show) {
+    for (const id of ["calRef", "calPatch"]) {
+      $(id).classList.toggle("hidden", !show);
+      if (!show) $(id).removeAttribute("src");
+    }
+  }
+
+  function wizPatch() {
+    const v = +wiz.value.toPrecision(6);
+    const url = `/api/hdr/solid.png?c=${v},${v},${v}${calSdr()}`;
+    const pre = new Image(); // swap once loaded: no flash of black between levels
+    pre.onload = () => { if (wiz) $("calPatch").src = url; };
+    pre.src = url;
+  }
+
+  function wizAction(what, fine) {
+    if (!wiz) return;
+    if (what === "up" || what === "down") {
+      const f = fine ? 1.015 : 1.06;
+      wiz.value = clamp(what === "up" ? wiz.value * f : wiz.value / f, 0.0002, wiz.refInput * 1.5);
+      wizPatch();
+    } else if (what === "ok") {
+      wiz.matches.push({ input: wiz.value, actual: wiz.target });
+      if (wiz.matches.length >= WIZ.steps) wizResult();
+      else wizStep();
+    } else if (what === "back") {
+      const last = wiz.matches.pop();
+      if (last) wizStep(last.input);
+    } else if (what === "finish") {
+      if (wiz.matches.length) wizResult();
+      else closeWizard();
+    } else if (what === "apply") {
+      const next = K.solveMatches(wiz.cfg, wiz.matches, WIZ.anchor);
+      closeWizard();
+      applyConfigToUI(next);
+      commitHistory();
+      document.querySelector('#viewTabs .tab[data-view="near_black"]')?.click();
+      toast("Measured curve set and being applied. Measure again to check it.", false, 6000);
+      calApply();
+    } else if (what === "cancel") {
+      closeWizard();
+    }
+  }
+
+  function wizResult() {
+    $("calHud").classList.add("hidden");
+    wizImages(false);
+    const body = $("calResultBody");
+    body.innerHTML = "";
+    for (const m of wiz.matches) {
+      const ratio = m.input / m.actual;
+      const verdict = ratio < 0.93 ? "shows too bright" : ratio > 1.07 ? "shows too dark" : "about right";
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${fmtLevel(m.actual)} nits</td><td>${fmtLevel(m.input)} nits</td><td>${verdict}</td>`;
+      body.append(tr);
+    }
+    $("calResultNote").textContent = "\"Sent for it\" is what the panel needed, with the current profile, to show the real level. "
+      + "Using it resets the shadow sliders and sets curve points below 100 nits; brighter levels keep their output.";
+    $("calResult").classList.remove("hidden");
+    $("calWizard").focus();
+  }
+
+  function closeWizard() {
+    wiz = null;
+    $("calWizard").classList.add("hidden");
+    wizImages(false);
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  }
+
+  function wireCalibrate() {
+    const seg = (id, key, attr) => $(id).addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      $(id).querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+      calOpt[key] = Number(b.dataset[attr]);
+      if (key === "top") renderCalibrate();
+    });
+    seg("calRange", "top", "top");
+    seg("calDir", "dir", "dir");
+    seg("calAmount", "amount", "amount");
+    $("calBars").addEventListener("click", (e) => {
+      const bar = e.target.closest(".cal-bar");
+      if (bar) calFixAt(Number(bar.dataset.nits));
+    });
+    $("calRamp").addEventListener("click", (e) => {
+      const img = $("calRamp").querySelector("img");
+      if (!img) return;
+      const r = img.getBoundingClientRect();
+      if (e.clientY > r.bottom) return; // the scale labels
+      calFixAt(C.pqToNits(clamp((e.clientX - r.left) / r.width, 0, 1) * C.nitsToPq(calOpt.top)));
+    });
+    $("btnCalStart").addEventListener("click", startWizard);
+    $("calWizard").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-cal]");
+      if (b) wizAction(b.dataset.cal, false);
+    });
+    $("calWizard").addEventListener("keydown", (e) => {
+      const map = { ArrowUp: "up", ArrowRight: "up", ArrowDown: "down", ArrowLeft: "down", Enter: "ok", Backspace: "back", Escape: "cancel" };
+      const what = map[e.key];
+      if (!what || !wiz) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (what === "cancel" || wizMeasuring()) wizAction(what, e.shiftKey);
+    });
+    window.addEventListener("resize", () => { if (wizMeasuring()) wizLayout(); });
+  }
+
   function populateDisplays(selectedId) {
     const sel = $("displaySelect");
     sel.innerHTML = "";
@@ -1494,6 +1747,8 @@
       document.querySelectorAll(".curve-only").forEach((el) => el.classList.toggle("hidden", !isCurve));
       $("cieWrap").classList.toggle("hidden", currentView !== "cie");
       $("patternsWrap").classList.toggle("hidden", currentView !== "patterns");
+      $("calibrateWrap").classList.toggle("hidden", currentView !== "calibrate");
+      if (currentView === "calibrate") refreshPatternTarget().then(renderCalibrate);
       $("profilesWrap").classList.toggle("hidden", currentView !== "profiles");
       if (currentView === "profiles") refreshProfiles();
       if (currentView === "patterns") refreshPatternTarget().then((changed) => changed && renderPatterns());
@@ -1859,6 +2114,7 @@
     buildSliders();
     applyFilter();
     wireEvents();
+    wireCalibrate();
     initTestPatterns();
 
     const data = await (await fetch("/api/init")).json();

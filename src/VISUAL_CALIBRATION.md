@@ -1,4 +1,32 @@
-# Visual Dither-Matching Calibration (Auto-Fix Idea)
+# Visual Dither-Matching Calibration
+
+**Implemented** in the Calibrate tab ("Measure near-black"): `static/calibrate.js`
+(`solveMatches`, tested in `test_near_black_calibration_math` on a simulated panel) and
+`/api/hdr/dither.png` (`hdr_png.dither`). Differences from the plan below:
+
+- **No neutralizing step.** It measures through the profile that is active (it applies the
+  editor's settings first if they aren't applied). With the measured curve `C` active, a
+  match says the panel shows `actual` nits for input `input`, so the new curve sends at
+  input `actual` what `C` sent at input `input`. This needs `C(0) = 0` (black floor <= 0),
+  which it checks, so the pattern's black pixels stay black.
+- Anchor 100 nits, always 50 % duty with 2x2-pixel blocks, 480x480 device-pixel reference
+  with a 160x160 patch, up to 11 halvings (50 -> 0.049 nits); "Can't tell, finish" stops
+  early. Below the darkest match the panel's own error there (real / sent) is assumed to
+  carry on to black.
+- Using the result resets `shadow_gamma` / `black_floor_nits` and replaces the points below
+  the anchor (and up to where the old roll-off reached, keeping its old output there).
+- Not yet: Firefox (HDR video), 25 % / 12.5 % duty, a block-size choice, showing the solved
+  curve before it is used.
+- Not checked on the real panel yet: whether Chromium shows the pattern exactly 1:1 at
+  fractional display scaling, and how repeatable people's matches are.
+
+The **Fix a jump** tool next to it (`fixJump`) is separate: click the bar where near-black
+jumps, and that level and everything darker is scaled down (or up) by 8/15/30 %, fading
+back to unchanged 3 octaves higher; each click applies live and is one undo step.
+
+---
+
+## Original plan
 
 A zero-hardware wizard for measuring the monitor's actual HDR luminance curve
 (especially the lifted near-black cliff) and auto-solving the MHC2 PQ curve.

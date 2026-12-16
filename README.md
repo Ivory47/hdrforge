@@ -70,6 +70,7 @@ Something wrong? **Revert** puts your display back to normal.
 - **Curve editor** with a near-black zoom view
 - **Colour**: saturation, white point, CIE plot
 - **HDR test patterns** to check your changes
+- **Calibrate tab** for near-black: click where the dark steps jump to smooth it out, or measure your panel by matching a square to a pixel pattern (needs Edge)
 - **Pick from screen**: read the HDR brightness of any pixel
 - **Presets** with undo / redo
 - **Profiles tab**: see, switch and delete installed HDR profiles

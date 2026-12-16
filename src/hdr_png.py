@@ -88,6 +88,41 @@ def ramp(start_nits: float, end_nits: float, weights: Rgb = (1.0, 1.0, 1.0), wid
     return encode_pq_png([row, row])
 
 
+DITHER_DUTIES = {0.5: ((1, 0), (0, 1)), 0.25: ((1, 0), (0, 0))}  # lit cells in a 2x2 tile of blocks
+
+
+def dither(nits: float, duty: float = 0.5, block: int = 2, width: int = 480, height: int = 480,
+           sdr_white=None) -> bytes:
+    """Gray pixels at `nits` and pure black (PQ code 0) mixed in a fixed pattern, `duty` of them lit.
+
+    On a display whose black is 0 nits, the average light is exactly duty x (what the panel shows
+    for `nits`), whatever its EOTF does there. Shown 1:1 on device pixels (no resampling, which would
+    blend lit and black in a nonlinear space) it is a physical brightness reference: the visual
+    calibration matches a solid patch against it (VISUAL_CALIBRATION.md). Blocks of `block` x
+    `block` pixels avoid crosstalk between neighbouring pixels.
+    """
+    tile = DITHER_DUTIES.get(float(duty), DITHER_DUTIES[0.5])
+    block = max(1, min(16, int(block)))
+    width = max(2, min(MAX_SIZE, int(width)))
+    height = max(2, min(MAX_SIZE, int(height)))
+    code = _code(max(0.0, nits) * browser_gain(sdr_white))
+    lit, dark = struct.pack(">HHH", code, code, code), b"\0" * 6
+    rows = []
+    for ty in range(2):
+        cells = [lit if tile[ty][(x // block) % 2] else dark for x in range(width)]
+        rows.append(b"\0" + b"".join(cells))  # filter byte: none
+    raw = b"".join(rows[(y // block) % 2] for y in range(height))
+    cll = max(1, round(max(0.0, nits) * browser_gain(sdr_white) * 10000))
+    return b"".join((
+        PNG_SIGNATURE,
+        _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 16, 2, 0, 0, 0)),
+        _chunk(b"cICP", CICP_BT2020_PQ),
+        _chunk(b"cLLI", struct.pack(">II", cll, cll)),
+        _chunk(b"IDAT", zlib.compress(raw, 6)),
+        _chunk(b"IEND", b""),
+    ))
+
+
 def decode_pq_png(data: bytes) -> Tuple[int, int, bytes, List[List[Tuple[int, int, int]]]]:
     """Minimal decoder for the files written above (tests). Returns w, h, cICP, 16-bit codes."""
     assert data[:8] == PNG_SIGNATURE

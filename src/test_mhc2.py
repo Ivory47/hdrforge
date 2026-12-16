@@ -412,6 +412,99 @@ def test_js_curve_matches_python():
             assert abs(js_sliders - evaluate_sliders_only(x, cfg)) < 1e-9, f"sliders differ at {x}"
 
 
+_CALIBRATE_SIM = r"""
+const C = require(process.argv[1] + '/curve.js');
+const K = require(process.argv[1] + '/calibrate.js');
+const base = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+// Simulated panel with lifted near-blacks: right at 100 nits, too bright below (0.1 nits -> ~0.28)
+const panel = (pq) => { const n = C.pqToNits(pq); return n <= 0 ? 0 : 100 * Math.pow(n / 100, 0.85); };
+const shown = (cfg) => { const f = C.makeCurve(cfg); return (nits) => panel(f(C.nitsToPq(nits))); };
+// The wizard with a perfect observer: halve the reference each step, find the matching input
+function wizard(cfg, steps) {
+  const emit = shown(cfg), matches = [];
+  let actual = 100;
+  for (let i = 0; i < steps; i++) {
+    const want = actual * 0.5;
+    let lo = 0, hi = 100;
+    for (let k = 0; k < 200; k++) { const mid = (lo + hi) / 2; (emit(mid) < want ? (lo = mid) : (hi = mid)); }
+    matches.push({ input: (lo + hi) / 2, actual: want });
+    actual = want;
+  }
+  return matches;
+}
+const levels = [];
+for (let i = 1; i <= 2000; i++) levels.push(i / 2000);
+const out = {};
+for (const [name, cfg] of Object.entries(base)) {
+  const m1 = wizard(cfg, 10);
+  const solved = K.solveMatches(cfg, m1, 100);
+  const emit = shown(solved), oldF = C.makeCurve(cfg), newF = C.makeCurve(solved);
+  out[name] = {
+    errors: m1.map((m) => emit(m.actual) / m.actual - 1),
+    above: [150, 400, 1000, 4000].map((n) => newF(C.nitsToPq(n)) - oldF(C.nitsToPq(n))),
+    second: wizard(solved, 10).map((m) => m.input / m.actual - 1),
+    monotone: levels.every((x, i) => i === 0 || newF(x) >= newF(levels[i - 1])),
+    points: solved.control_points.length,
+  };
+  // Stopped after 4 steps (down to 6.25 nits): below that the last correction carries on to black
+  const early = K.solveMatches(cfg, m1.slice(0, 4), 100), earlyEmit = shown(early);
+  out[name].early = [3, 1, 0.3, 0.05].map((n) => earlyEmit(n) / n - 1);
+  out[name].raw = [3, 1, 0.3, 0.05].map((n) => shown(cfg)(n) / n - 1);
+  // Jump fixer: 20 % darker at 0.5 nits and below, fading out by 4 nits
+  const jumpNits = (c) => { const f = C.makeCurve(c); return (n) => C.pqToNits(f(C.nitsToPq(n))); };
+  const before = jumpNits(cfg);
+  const dark = K.fixJump(cfg, 0.5, { amount: 0.2, dir: -1 }), lift = K.fixJump(cfg, 0.5, { amount: 0.2, dir: 1 });
+  let many = cfg;
+  for (const n of [0.5, 0.3, 1, 0.5, 2, 0.05, 0.5, 0.2]) many = K.fixJump(many, n, { amount: 0.15, dir: -1 });
+  const manyF = C.makeCurve(many);
+  out[name].jump = {
+    dark: [0.1, 0.5, 4, 100].map((n) => jumpNits(dark)(n) / before(n)),
+    lift: [0.1, 0.5, 4, 100].map((n) => jumpNits(lift)(n) / before(n)),
+    manyPoints: many.control_points.length,
+    manyMonotone: levels.every((x, i) => i === 0 || manyF(x) >= manyF(levels[i - 1])),
+    manyAbove: [20, 100, 1000].map((n) => manyF(C.nitsToPq(n)) - C.makeCurve(cfg)(C.nitsToPq(n))),
+  };
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def test_near_black_calibration_math():
+    """calibrate.js: the dither wizard's answers make each measured level come out right on a
+    simulated lifted-black panel, and the jump fixer changes only the shadows."""
+    node = shutil.which("node")
+    if not node:
+        print("    (skipped: node not installed)")
+        return
+    def as_js(c):
+        cfg = ProfileConfig.from_dict(c)
+        return {**cfg.__dict__, "control_points": [list(p) for p in cfg.control_points]}
+    cfgs = {"neutral": as_js({}),
+            "rolloff": as_js({"shadow_gamma": 1.4, "shadow_knee_nits": 60, "midtone_boost": 0.3})}
+    static = str(Path(__file__).resolve().parent / "static")
+    res = json.loads(subprocess.run([node, "-e", _CALIBRATE_SIM, static], input=json.dumps(cfgs),
+                                    capture_output=True, text=True, check=True).stdout)
+    for name, r in res.items():
+        assert max(abs(e) for e in r["errors"]) < 0.01, (name, r["errors"])
+        assert max(abs(e) for e in r["second"]) < 0.02, (name, "a second run should find it accurate", r["second"])
+        # The spline segment right above the changed range bends a little (150 nits: < 0.5 %); highlights exact
+        assert abs(r["above"][0]) < 0.002 and max(abs(d) for d in r["above"][1:]) < 1e-9, (name, r["above"])
+        assert r["monotone"] and r["points"] < 40, name
+        j = r["jump"]
+        assert abs(j["dark"][0] - 0.8) < 0.03 and abs(j["dark"][1] - 0.8) < 0.03, (name, j["dark"])
+        assert abs(j["lift"][1] - 1 / 0.8) < 0.04, (name, j["lift"])
+        for ratios in (j["dark"], j["lift"]):
+            assert abs(ratios[2] - 1) < 0.01 and abs(ratios[3] - 1) < 1e-9, (name, "unchanged from 8x the jump up")
+        assert j["manyMonotone"] and j["manyPoints"] < 40, (name, j["manyPoints"])
+        assert max(abs(d) for d in j["manyAbove"][:2]) < 1e-3 and j["manyAbove"][2] == 0, (name, j["manyAbove"])
+    # Stopped early: below the darkest match the panel's own error is carried on, whatever the old
+    # curve did there. The simulated panel's error keeps growing toward black, so that only partly
+    # corrects it, but clearly better than leaving the panel uncorrected.
+    early, plain = res["rolloff"]["early"], res["neutral"]["early"]
+    assert all(abs(a - b) < 0.002 for a, b in zip(early, plain)), (early, plain)
+    assert all(abs(e) < 0.6 * raw for e, raw in zip(plain, res["neutral"]["raw"])), (plain, res["neutral"]["raw"])
+
+
 def test_hdr_patterns_are_absolute_pq():
     for nits in (0.05, 1.0, 203.0, 1000.0):
         w, h, cicp, px = hdr_png.decode_pq_png(hdr_png.solid((nits, nits, nits)))
@@ -423,6 +516,21 @@ def test_hdr_patterns_are_absolute_pq():
     assert abs(pq_to_nits(px[0][-1][0] / 65535) - 10) < 0.02 and px[0][-1][1] == 0
     reds = [p[0] for p in px[0]]
     assert all(b >= a for a, b in zip(reds, reds[1:]))
+
+
+def test_dither_pattern_lights_exactly_the_duty_fraction():
+    """The calibration reference: lit pixels at the requested nits, the rest PQ code 0 (true black)."""
+    for duty, block in ((0.5, 2), (0.25, 2), (0.5, 1), (0.25, 3)):
+        w, h, cicp, px = hdr_png.decode_pq_png(hdr_png.dither(12.5, duty, block, 48, 36))
+        assert (w, h) == (48, 36) and cicp == bytes((9, 16, 0, 1))
+        flat = [c for row in px for c in row]
+        lit = [c for c in flat if c != (0, 0, 0)]
+        assert len(lit) / len(flat) == duty, (duty, block, len(lit) / len(flat))
+        assert all(c[0] == c[1] == c[2] for c in lit)
+        assert abs(pq_to_nits(lit[0][0] / 65535) - 12.5) < 0.02
+        assert px[0][:block] == [lit[0]] * block and px[0][block] == (0, 0, 0), "blocks of block x block pixels"
+    _, _, _, px = hdr_png.decode_pq_png(hdr_png.dither(100, 0.5, 2, 8, 8, sdr_white=203 / 2))
+    assert abs(pq_to_nits(px[0][0][0] / 65535) - 200) < 0.2, "pre-scaled for the browser like the other patterns"
 
 
 def test_hdr_patterns_correct_for_browser_sdr_white():
