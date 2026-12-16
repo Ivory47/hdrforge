@@ -23,8 +23,12 @@ from mhc2_icc import (
     ProfileConfig,
     build_icc_profile,
     build_monotone_spline,
+    build_offset_spline,
     compute_xyz_matrix,
+    decode_settings_tag,
+    encode_settings_tag,
     daylight_locus_xy,
+    evaluate_channel_curves,
     evaluate_pq_curve,
     evaluate_sliders_only,
     generate_luts,
@@ -382,6 +386,8 @@ _PARITY_CONFIGS = [
     {**BUILTIN_PRESETS["Windows Desktop SDR-in-HDR (Gamma 2.2)"], "shadow_gamma": 0.8},
     {**BUILTIN_PRESETS["Neutral / Identity (Reset)"], "black_floor_nits": 0.02, "midtone_boost": -0.3,
      "control_points": [[0, 0], [0.2, 0.26], [0.4, 0.38], [0.41, 0.5], [0.7, 0.6], [1, 0.97]]},
+    {**BUILTIN_PRESETS["Peak 1000 - Shadow Fix + Vivid"],
+     "channel_points": {"r": [[0.05, -0.01], [0.2, 0.02], [0.45, 0.0]], "g": [[0.1, 0.008]], "b": []}},
 ]
 
 
@@ -395,8 +401,9 @@ def test_js_curve_matches_python():
         "const C = require(process.argv[1]);"
         "const {cfgs, xs} = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
         "process.stdout.write(JSON.stringify(cfgs.map(c => {"
-        "  const f = C.makeCurve(c);"
-        "  return {curve: xs.map(f), sliders: xs.map(x => C.evaluateSliders(x, c))};"
+        "  const f = C.makeCurve(c), ch = C.makeChannelCurves(c);"
+        "  return {curve: xs.map(f), sliders: xs.map(x => C.evaluateSliders(x, c)),"
+        "          rgb: xs.map(x => [ch.r(x), ch.g(x), ch.b(x)])};"
         "})));"
     )
     curve_js = str(Path(__file__).resolve().parent / "static" / "curve.js")
@@ -407,9 +414,42 @@ def test_js_curve_matches_python():
     results = json.loads(out.stdout)
     for cfg, res in zip(cfgs, results):
         spline = build_monotone_spline(cfg.control_points)
-        for x, js_curve, js_sliders in zip(xs, res["curve"], res["sliders"]):
+        offsets = [build_offset_spline(cfg.channel_points[ch]) for ch in ("r", "g", "b")]
+        for x, js_curve, js_sliders, js_rgb in zip(xs, res["curve"], res["sliders"], res["rgb"]):
             assert abs(js_curve - evaluate_pq_curve(x, cfg, spline)) < 1e-9, f"curve differs at {x}"
             assert abs(js_sliders - evaluate_sliders_only(x, cfg)) < 1e-9, f"sliders differ at {x}"
+            py_rgb = evaluate_channel_curves(x, cfg, spline, offsets)
+            assert all(abs(a - b) < 1e-9 for a, b in zip(js_rgb, py_rgb)), f"R/G/B curves differ at {x}"
+
+
+def test_channel_curves_keep_their_offset_from_the_brightness_curve():
+    """R/G/B points are offsets from the brightness curve: they follow it, and an offset clipped at 0
+    while the brightness curve is pulled down comes back unchanged when it is raised again."""
+    x = nits_to_pq(2.0)
+    cfg = ProfileConfig.from_dict({"channel_points": {"r": [[x, -0.05]]}})
+    r, g, b = generate_luts(cfg)
+    i = round(x * (cfg.lut_size - 1))
+    xi = i / (cfg.lut_size - 1)
+    assert abs(g[i] - xi) < 1e-9 and abs(b[i] - xi) < 1e-9, "other channels untouched"
+    assert abs((g[i] - r[i]) - build_offset_spline([[x, 0.05]])(xi)) < 1e-9, "red sits 0.05 PQ below"
+    # Pull the brightness curve to 0 there: red clips at 0 ...
+    down = ProfileConfig.from_dict({**cfg.__dict__, "control_points": [[0, 0], [x, 0.0], [0.6, 0.6], [1, 1]]})
+    rd, gd, _ = generate_luts(down)
+    assert gd[i] < 1e-6 and rd[i] == 0.0
+    # ... and raising it again brings red back 0.05 below, because the offset itself never changed
+    assert down.channel_points == cfg.channel_points
+    up = ProfileConfig.from_dict({**down.__dict__, "control_points": [[0, 0], [x, x + 0.03], [0.6, 0.6], [1, 1]]})
+    ru, gu, _ = generate_luts(up)
+    assert abs((gu[i] - ru[i]) - (g[i] - r[i])) < 1e-9
+    # Black stays black and peak passes 1:1 in every channel
+    for lut in generate_luts(ProfileConfig.from_dict({"channel_points": {"r": [[0.01, 0.2]], "b": [[0.99, -0.3]]}})):
+        assert lut[0] == 0.0 and lut[-1] == 1.0
+    # Bad input is dropped, not fatal (invariant 4)
+    bad = ProfileConfig.from_dict({"channel_points": {"r": [[0.5, None], ["x", 1], [0, 0.1], [1.5, 0.1], [0.3, 0.2]],
+                                                      "g": "nope"}})
+    assert bad.channel_points == {"r": [[0.3, 0.2]], "g": [], "b": []}
+    # Saved in the profile's settings tag and read back exactly
+    assert ProfileConfig.from_dict(decode_settings_tag(encode_settings_tag(cfg))).channel_points == cfg.channel_points
 
 
 _CALIBRATE_SIM = r"""
@@ -503,6 +543,50 @@ def test_near_black_calibration_math():
     early, plain = res["rolloff"]["early"], res["neutral"]["early"]
     assert all(abs(a - b) < 0.002 for a, b in zip(early, plain)), (early, plain)
     assert all(abs(e) < 0.6 * raw for e, raw in zip(plain, res["neutral"]["raw"])), (plain, res["neutral"]["raw"])
+
+
+_TINT_SIM = r"""
+const C = require(process.argv[1] + '/curve.js');
+const K = require(process.argv[1] + '/calibrate.js');
+const cfg = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const Y = (t) => 0.2627 * t.r + 0.678 * t.g + 0.0593 * t.b;
+let c = cfg;
+for (let i = 0; i < 3; i++) c = K.nudgeTint(c, 0.1, 'warmer');
+const warm = K.tintAt(c, 0.1);
+c = K.nudgeTint(c, 0.5, 'magenta');
+const mag = K.tintAt(c, 0.5), warmAfter = K.tintAt(c, 0.1);
+const far = [10, 100, 1000].map((n) => K.tintAt(c, n));
+const pointsTinted = JSON.parse(JSON.stringify(c.channel_points));
+const ch = C.makeChannelCurves(c);
+let back = K.nudgeTint(c, 0.1, 'neutral');
+back = K.nudgeTint(back, 0.5, 'neutral');
+process.stdout.write(JSON.stringify({ warm, mag, warmAfter, far, Ywarm: Y(warm), Ymag: Y(mag),
+  black: [ch.r(0), ch.g(0), ch.b(0)], peak: [ch.r(1), ch.g(1), ch.b(1)],
+  pointsTinted, pointsBack: back.channel_points }));
+"""
+
+
+def test_near_black_tint_tool():
+    """nudgeTint: shifts the channel balance at one dark level, keeps its luminance, leaves
+    brighter levels neutral, and "neutral" removes its points again."""
+    node = shutil.which("node")
+    if not node:
+        print("    (skipped: node not installed)")
+        return
+    cfg = ProfileConfig.from_dict({})
+    js = {**cfg.__dict__, "control_points": [list(p) for p in cfg.control_points]}
+    static = str(Path(__file__).resolve().parent / "static")
+    r = json.loads(subprocess.run([node, "-e", _TINT_SIM, static], input=json.dumps(js),
+                                  capture_output=True, text=True, check=True).stdout)
+    assert r["warm"]["r"] > 1.04 and r["warm"]["b"] < 0.95, r["warm"]
+    assert r["mag"]["g"] < 0.99 and r["mag"]["r"] > 1.0, r["mag"]
+    assert abs(r["Ywarm"] - 1) < 0.01 and abs(r["Ymag"] - 1) < 0.01, "luminance kept"
+    assert abs(r["warmAfter"]["r"] - r["warm"]["r"]) < 0.01, "tinting another level keeps this one"
+    for t in r["far"]:
+        assert all(abs(t[k] - 1) < 1e-9 for k in "rgb"), ("fades to neutral by 16x the highest tinted level", t)
+    assert r["black"] == [0, 0, 0] and r["peak"] == [1, 1, 1]
+    assert all(len(v) <= 3 for v in r["pointsTinted"].values()), r["pointsTinted"]
+    assert r["pointsBack"] == {"r": [], "g": [], "b": []}, r["pointsBack"]
 
 
 def test_hdr_patterns_are_absolute_pq():

@@ -50,6 +50,11 @@
   // ---------------------------------------------------------------------------
   const values = Object.fromEntries(SLIDERS.map((d) => [d.id, d.def]));
   let controlPoints = DEFAULT_POINTS.map((p) => p.slice());
+  // R/G/B curve points: [in_pq, offset_pq] from the brightness curve (they follow it when it changes)
+  let channelPoints = { r: [], g: [], b: [] };
+  let editChannel = "main"; // which curve the editor's points belong to: main | r | g | b
+  const CH_COLORS = { r: "#d96464", g: "#5cb874", b: "#7d9be0" };
+  const CH_NAMES = { r: "Red", g: "Green", b: "Blue" };
   let displays = [];
   let presets = {};
   let builtinPresets = new Set();
@@ -234,6 +239,8 @@
       name: $("profile_name").value.trim() || "Custom HDR",
       lut_size: 4096,
       control_points: controlPoints.map((p) => [Number(p[0].toFixed(5)), Number(p[1].toFixed(5))]),
+      channel_points: Object.fromEntries(["r", "g", "b"].map((ch) =>
+        [ch, channelPoints[ch].map((p) => [Number(p[0].toFixed(6)), Number(p[1].toFixed(6))])])),
       color_preset: $("color_preset").value,
       gamut_mode: $("gamut_mode").value,
       custom_primaries: {
@@ -263,6 +270,11 @@
     controlPoints = Array.isArray(cfg.control_points) && cfg.control_points.length >= 2
       ? cfg.control_points.map((p) => [Number(p[0]), Number(p[1])]).sort((a, b) => a[0] - b[0])
       : DEFAULT_POINTS.map((p) => p.slice());
+    const cp = cfg.channel_points || {};
+    channelPoints = Object.fromEntries(["r", "g", "b"].map((ch) => [ch, (Array.isArray(cp[ch]) ? cp[ch] : [])
+      .map((p) => [Number(p[0]), Number(p[1])])
+      .filter(([x, d]) => x > 0 && x < 1 && Number.isFinite(d))
+      .sort((a, b) => a[0] - b[0])]));
     selectedIdx = -1;
     onChange();
   }
@@ -558,11 +570,22 @@
     return clamp(C.evaluateSliders(x, cfg) + y - x, 0, 1);
   }
 
+  // Where point i of the curve being edited is drawn: the main curve's points sit on the final
+  // curve; a channel point sits at the brightness curve plus its offset (clamped to 0..1)
+  const editingMain = () => editChannel === "main";
+  const activePoints = () => (editingMain() ? controlPoints : channelPoints[editChannel]);
+  function pointY(i, cfg, main) {
+    if (editingMain()) return pointFinalY(i, cfg);
+    const [x, d] = channelPoints[editChannel][i];
+    return clamp(main(x) + d, 0, 1);
+  }
+
   function hitTest(cx, cy) {
     const cfg = getConfig();
+    const main = C.makeCurve(cfg);
     let best = -1, bestD = HIT_RADIUS;
-    controlPoints.forEach(([x], i) => {
-      const fy = pointFinalY(i, cfg);
+    activePoints().forEach(([x], i) => {
+      const fy = pointY(i, cfg, main);
       if (x > maxPq() + 1e-9 || fy > maxPq() + 1e-9) return;
       const [px, py] = toPx(x, fy);
       const d = Math.hypot(cx - px, cy - py);
@@ -571,10 +594,27 @@
     return best;
   }
 
-  const isEndpoint = (i) => i === 0 || i === controlPoints.length - 1;
+  function setEditChannel(ch) {
+    editChannel = ch in CH_NAMES ? ch : "main";
+    selectedIdx = hoverIdx = dragIdx = -1;
+    document.querySelectorAll("#curveChannel button").forEach((b) => b.classList.toggle("active", b.dataset.ch === editChannel));
+    $("btnResetPoints").title = editingMain() ? "Reset points" : `Remove all ${CH_NAMES[editChannel].toLowerCase()} points`;
+    updateReadout();
+    requestDraw();
+  }
+
+  const isEndpoint = (i) => editingMain() && (i === 0 || i === controlPoints.length - 1);
 
   function movePoint(i, x, finalY) {
     const cfg = getConfig();
+    if (!editingMain()) {
+      // A channel point stores its offset from the brightness curve, so it moves with that curve
+      const pts = channelPoints[editChannel];
+      x = clamp(x, (pts[i - 1] ? pts[i - 1][0] : 0) + 0.004, (pts[i + 1] ? pts[i + 1][0] : 1) - 0.004);
+      pts[i] = [x, clamp(finalY - C.makeCurve(cfg)(x), -1, 1)];
+      onChange();
+      return;
+    }
     if (i === 0) x = 0;
     else if (i === controlPoints.length - 1) x = 1;
     else x = clamp(x, controlPoints[i - 1][0] + 0.004, controlPoints[i + 1][0] - 0.004);
@@ -585,16 +625,17 @@
 
   // Insert a control point at input x whose final output is finalY; returns its index
   function addPoint(x, finalY) {
-    controlPoints.push([x, x]);
-    controlPoints.sort((a, b) => a[0] - b[0]);
-    const idx = controlPoints.findIndex((p) => p[0] === x);
+    const pts = activePoints();
+    pts.push([x, editingMain() ? x : 0]);
+    pts.sort((a, b) => a[0] - b[0]);
+    const idx = pts.findIndex((p) => p[0] === x);
     movePoint(idx, x, finalY);
     return idx;
   }
 
   function deletePoint(i) {
     if (i < 0 || isEndpoint(i)) return;
-    controlPoints.splice(i, 1);
+    activePoints().splice(i, 1);
     selectedIdx = -1;
     hoverIdx = -1;
     onChange();
@@ -615,7 +656,8 @@
       const [x, yCursor] = fromPx(cx, cy);
       if (x <= 0.002 || x >= 0.998) return;
       // Snap onto the curve when clicking close to it, otherwise put the point at the cursor
-      const curveY = C.makeCurve(getConfig())(x);
+      const cfgNow = getConfig();
+      const curveY = editingMain() ? C.makeCurve(cfgNow)(x) : C.makeChannelCurves(cfgNow)[editChannel](x);
       const finalY = Math.abs(toPx(x, curveY)[1] - cy) < 14 ? curveY : yCursor;
       idx = addPoint(x, finalY);
     }
@@ -631,7 +673,7 @@
     if (dragIdx >= 0) {
       const [x, y] = fromPx(cx, cy);
       movePoint(dragIdx, x, y);
-      hoverPx = controlPoints[dragIdx][0];
+      hoverPx = activePoints()[dragIdx][0];
     } else {
       hoverIdx = hitTest(cx, cy);
       curveCanvas.style.cursor = hoverIdx >= 0 ? "grab" : "crosshair";
@@ -672,13 +714,13 @@
     }
     const step = (e.shiftKey ? 0.01 : 0.002) * maxPq();
     const cfg = getConfig();
-    const x = controlPoints[selectedIdx][0];
-    const fy = pointFinalY(selectedIdx, cfg);
+    const x = activePoints()[selectedIdx][0];
+    const fy = pointY(selectedIdx, cfg, C.makeCurve(cfg));
     const moves = { ArrowUp: [0, step], ArrowDown: [0, -step], ArrowLeft: [-step, 0], ArrowRight: [step, 0] };
     if (moves[e.key]) {
       e.preventDefault();
       movePoint(selectedIdx, x + moves[e.key][0], clamp(fy + moves[e.key][1], 0, 1));
-      hoverPx = controlPoints[selectedIdx][0];
+      hoverPx = activePoints()[selectedIdx][0];
       updateReadout();
     } else if (e.key === "Escape") {
       selectedIdx = -1;
@@ -697,6 +739,7 @@
     }
     const x = C.nitsToPq(r.nits);
     pickedPq = x;
+    setEditChannel("main"); // a picked level becomes a brightness-curve point
     let idx = controlPoints.findIndex((p) => Math.abs(p[0] - x) < 0.004);
     let added = false;
     if (idx < 0) {
@@ -728,6 +771,14 @@
       return;
     }
     const inN = C.pqToNits(hoverPx);
+    if (!editingMain()) {
+      const chs = C.makeChannelCurves(getConfig());
+      const mainN = C.pqToNits(chs.main(hoverPx)), chN = C.pqToNits(chs[editChannel](hoverPx));
+      const rel = mainN > 0 ? (chN / mainN - 1) * 100 : 0;
+      $("hoverReadout").textContent = `${CH_NAMES[editChannel]}: ${fmtNits(inN)} nits → ${fmtNits(chN)} nits`
+        + ` (${rel >= 0 ? "+" : ""}${rel.toFixed(1)}% vs the brightness curve)`;
+      return;
+    }
     const outN = C.pqToNits(C.makeCurve(getConfig())(hoverPx));
     const pct = inN > 0 ? ((outN / inN - 1) * 100) : 0;
     const label = dragIdx >= 0 ? "Point" : "Curve";
@@ -847,8 +898,8 @@
     ctx.beginPath();
     ctx.rect(PAD.l, PAD.t - 2, pw, ph + 4);
     ctx.clip();
-    ctx.strokeStyle = "#e8e8e8";
-    ctx.lineWidth = 2.3;
+    ctx.strokeStyle = editingMain() ? "#e8e8e8" : "rgba(232,232,232,0.55)";
+    ctx.lineWidth = editingMain() ? 2.3 : 1.6;
     ctx.beginPath();
     const n = Math.max(2, Math.round(pw));
     for (let i = 0; i <= n; i++) {
@@ -857,6 +908,24 @@
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     }
     ctx.stroke();
+    // R/G/B curves, where they differ from the brightness curve or while editing one
+    if (!editingMain() || C.hasChannelPoints(cfg)) {
+      const chs = C.makeChannelCurves(cfg);
+      for (const ch of ["r", "g", "b"]) {
+        if (ch !== editChannel && !channelPoints[ch].length) continue;
+        ctx.strokeStyle = CH_COLORS[ch];
+        ctx.globalAlpha = ch === editChannel ? 1 : 0.6;
+        ctx.lineWidth = ch === editChannel ? 1.8 : 1.2;
+        ctx.beginPath();
+        for (let i = 0; i <= n; i++) {
+          const x = (i / n) * mp;
+          const [px, py] = toPx(x, chs[ch](x));
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
     ctx.restore();
 
     // Hover guide
@@ -868,15 +937,15 @@
       ctx.beginPath(); ctx.arc(gx, gy, 3, 0, Math.PI * 2); ctx.fill();
     }
 
-    // Control points
-    controlPoints.forEach(([x], i) => {
-      const fy = pointFinalY(i, cfg);
+    // Control points of the curve being edited
+    activePoints().forEach(([x], i) => {
+      const fy = pointY(i, cfg, curve);
       if (x > mp + 1e-9 || fy > mp + 1e-9) return;
       const [px, py] = toPx(x, fy);
       const active = i === dragIdx || i === selectedIdx;
       ctx.beginPath();
       ctx.arc(px, py, active ? 6.5 : i === hoverIdx ? 6 : 5, 0, Math.PI * 2);
-      ctx.fillStyle = isEndpoint(i) ? "#d99b38" : active ? "#ffffff" : "#d4d4d4";
+      ctx.fillStyle = isEndpoint(i) ? "#d99b38" : !editingMain() ? CH_COLORS[editChannel] : active ? "#ffffff" : "#d4d4d4";
       ctx.fill();
       ctx.lineWidth = 1.75;
       ctx.strokeStyle = active ? "#d99b38" : "#0c0c0c";
@@ -1269,7 +1338,9 @@
   const K = window.HDRCalibrate;
   const CAL_BARS = 16;
   const calOpt = { top: 5, dir: -1, amount: 0.15 };
-  let calMarkNits = null; // level of the last click, outlined so the next one is easy to compare
+  const TINT_LEVELS = [0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];
+  const TINT_REF = 20; // brighter gray to compare the hue against
+  let tintLevel = 0.1;
   const calSdr = () => {
     const sdr = patternTarget && patternTarget.sdr_white_nits;
     return sdr ? `&sdr=${+sdr.toFixed(2)}` : "";
@@ -1296,7 +1367,6 @@
       cell.className = "cal-bar";
       cell.dataset.nits = n;
       cell.title = i ? `${fmtLevel(n)} nits: click if the jump is here` : "Black";
-      if (calMarkNits !== null && Math.abs(n - calMarkNits) < 1e-9) cell.classList.add("marked");
       const img = document.createElement("img");
       img.className = "hdr";
       img.src = `/api/hdr/solid.png?c=${n},${n},${n}${calSdr()}`;
@@ -1312,18 +1382,68 @@
     scale.className = "ramp-scale";
     scale.innerHTML = `<span>0</span><span>${calOpt.top} nits</span>`;
     ramp.append(img, scale);
-    if (calMarkNits !== null && calMarkNits <= calOpt.top) {
-      const mark = document.createElement("div");
-      mark.className = "cal-mark";
-      mark.style.left = `${(100 * C.nitsToPq(calMarkNits)) / C.nitsToPq(calOpt.top)}%`;
-      ramp.append(mark);
+
+    const tp = $("tintPatches");
+    tp.innerHTML = "";
+    const patch = (n, label) => {
+      const cell = document.createElement("div");
+      const im = document.createElement("img");
+      im.className = "hdr";
+      im.src = `/api/hdr/solid.png?c=${n},${n},${n}${calSdr()}`;
+      const sp = document.createElement("span");
+      sp.textContent = label;
+      cell.append(im, sp);
+      return cell;
+    };
+    TINT_LEVELS.forEach((n) => tp.append(patch(n, fmtLevel(n))));
+    tp.append(document.createElement("div"), patch(TINT_REF, `${TINT_REF} ref`));
+    const lv = $("tintLevel");
+    lv.innerHTML = "";
+    for (const n of TINT_LEVELS) {
+      const b = document.createElement("button");
+      b.dataset.nits = n;
+      b.textContent = fmtLevel(n);
+      b.classList.toggle("active", n === tintLevel);
+      lv.append(b);
     }
+    updateTintReadout();
     updateCalState();
+  }
+
+  function updateTintReadout() {
+    const t = K.tintAt(getConfig(), tintLevel);
+    const f = (v) => `${v >= 1 ? "+" : ""}${((v - 1) * 100).toFixed(1)}%`;
+    $("tintReadout").textContent = `At ${fmtLevel(tintLevel)} nits: red ${f(t.r)} · green ${f(t.g)} · blue ${f(t.b)}`;
+  }
+
+  // Checkpoint: the settings before the first of a run of Calibrate changes. "Back to before
+  // calibrating" is offered while the settings are still exactly what the last Calibrate change made.
+  let calCheckpoint = null; // { before, after } config JSON
+  function calChange(apply) {
+    const before = JSON.stringify(getConfig());
+    if (!calCheckpoint || calCheckpoint.after !== before) calCheckpoint = { before, after: null };
+    apply();
+    calCheckpoint.after = JSON.stringify(getConfig());
+    commitHistory();
+    updateCalState();
+    calApply();
+  }
+  function calRestoreCheckpoint() {
+    if (!calCheckpoint) return;
+    applyConfigToUI(JSON.parse(calCheckpoint.before));
+    calCheckpoint = null;
+    commitHistory();
+    renderCalibrate();
+    calApply();
+    toast("Back to the settings from before calibrating.", false, 2500);
   }
 
   function updateCalState() {
     const el = $("calApplyState");
     if (!el) return;
+    const cfgJson = JSON.stringify(getConfig());
+    $("btnCalCheckpoint").classList.toggle("hidden", !calCheckpoint || calCheckpoint.after !== cfgJson);
+    if (currentView === "calibrate" && $("tintReadout")) updateTintReadout();
     const key = applyKey();
     const [text, cls] = applying ? ["Applying…", ""]
       : key === lastAppliedKey ? ["Applied ✓", "ok"]
@@ -1345,14 +1465,12 @@
 
   function calFixAt(nits) {
     if (!(nits > 0.0005)) return toast("Click a level above black.", false, 1800);
-    const next = K.fixJump(getConfig(), nits, { amount: calOpt.amount, dir: calOpt.dir });
-    controlPoints = next.control_points.map((p) => p.slice());
-    selectedIdx = -1;
-    calMarkNits = nits;
-    onChange();
-    commitHistory();
-    renderCalibrate();
-    calApply();
+    calChange(() => {
+      const next = K.fixJump(getConfig(), nits, { amount: calOpt.amount, dir: calOpt.dir });
+      controlPoints = next.control_points.map((p) => p.slice());
+      selectedIdx = -1;
+      onChange();
+    });
   }
 
   // --- Measurement wizard (VISUAL_CALIBRATION.md): match a solid patch to a lit/black pixel pattern
@@ -1442,11 +1560,9 @@
     } else if (what === "apply") {
       const next = K.solveMatches(wiz.cfg, wiz.matches, WIZ.anchor);
       closeWizard();
-      applyConfigToUI(next);
-      commitHistory();
+      calChange(() => applyConfigToUI(next));
       document.querySelector('#viewTabs .tab[data-view="near_black"]')?.click();
-      toast("Measured curve set and being applied. Measure again to check it.", false, 6000);
-      calApply();
+      toast("Measured curve set and being applied. Measure again to check it; the Calibrate tab can take you back.", false, 7000);
     } else if (what === "cancel") {
       closeWizard();
     }
@@ -1500,6 +1616,19 @@
       calFixAt(C.pqToNits(clamp((e.clientX - r.left) / r.width, 0, 1) * C.nitsToPq(calOpt.top)));
     });
     $("btnCalStart").addEventListener("click", startWizard);
+    $("btnCalCheckpoint").addEventListener("click", calRestoreCheckpoint);
+    $("tintLevel").addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      tintLevel = Number(b.dataset.nits);
+      $("tintLevel").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+      updateTintReadout();
+    });
+    $("tintButtons").addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      calChange(() => applyConfigToUI(K.nudgeTint(getConfig(), tintLevel, b.dataset.tint, 0.015)));
+    });
     $("calWizard").addEventListener("click", (e) => {
       const b = e.target.closest("[data-cal]");
       if (b) wizAction(b.dataset.cal, false);
@@ -1682,6 +1811,7 @@
       for (const d of SLIDERS) if (d.id !== "max_nits") setValue(d.id, d.def, "", true);
       for (const [id, def] of Object.entries(SELECTS)) $(id).value = def;
       controlPoints = DEFAULT_POINTS.map((p) => p.slice());
+      channelPoints = { r: [], g: [], b: [] };
       selectedIdx = -1;
       onChange();
       toast("Everything reset to neutral 1:1 (peak luminance kept).");
@@ -1733,9 +1863,14 @@
     });
 
     $("btnResetPoints").addEventListener("click", () => {
-      controlPoints = DEFAULT_POINTS.map((p) => p.slice());
+      if (editingMain()) controlPoints = DEFAULT_POINTS.map((p) => p.slice());
+      else channelPoints[editChannel] = [];
       selectedIdx = -1;
       onChange();
+    });
+    $("curveChannel").addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (b) setEditChannel(b.dataset.ch);
     });
 
     $("viewTabs").addEventListener("click", (e) => {

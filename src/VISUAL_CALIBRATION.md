@@ -24,6 +24,12 @@ The **Fix a jump** tool next to it (`fixJump`) is separate: click the bar where 
 jumps, and that level and everything darker is scaled down (or up) by 8/15/30 %, fading
 back to unchanged 3 octaves higher; each click applies live and is one undo step.
 
+**Near-black tint** (`nudgeTint`): pick a dark level and press Greener / Pinker / Warmer /
+Cooler (1.5 % per press, BT.2020 luminance kept); it sets R/G/B curve points at that level.
+
+All Calibrate changes can be undone together with "Back to before calibrating" while
+nothing else has been changed since.
+
 ---
 
 ## Original plan

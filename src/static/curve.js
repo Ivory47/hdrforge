@@ -41,20 +41,8 @@
     return t * t * (3 - 2 * t);
   }
 
-  // Fritsch-Carlson monotone cubic spline through [[x, y], ...] in [0,1]
-  function buildMonotoneSpline(points) {
-    const pts = points
-      .map(([x, y]) => [clamp01(Number(x)), clamp01(Number(y))])
-      .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    const cleaned = [];
-    for (const [x, y] of pts) {
-      if (cleaned.length && Math.abs(x - cleaned[cleaned.length - 1][0]) < 1e-6) cleaned[cleaned.length - 1] = [x, y];
-      else cleaned.push([x, y]);
-    }
-    if (!cleaned.length) return (x) => x;
-    if (cleaned[0][0] > 0) cleaned.unshift([0, 0]);
-    if (cleaned[cleaned.length - 1][0] < 1) cleaned.push([1, 1]);
-
+  // Monotone cubic Hermite through sorted, de-duplicated points (no overshoot between them)
+  function fritschCarlson(cleaned, clamp) {
     const n = cleaned.length;
     if (n === 2) {
       const [[x0, y0], [x1, y1]] = cleaned;
@@ -109,8 +97,42 @@
       const t2 = t * t, t3 = t2 * t;
       const val = (2 * t3 - 3 * t2 + 1) * ys[i] + (t3 - 2 * t2 + t) * h * m[i]
         + (-2 * t3 + 3 * t2) * ys[i + 1] + (t3 - t2) * h * m[i + 1];
-      return clamp01(val);
+      return clamp ? clamp01(val) : val;
     };
+  }
+
+  // Per-channel offset (PQ) from the brightness curve, through [[x, offset], ...]; mirror of
+  // build_offset_spline. 0 at black and at peak, no 0..1 clamp.
+  function buildOffsetSpline(points) {
+    const pts = (points || [])
+      .map(([x, d]) => [Number(x), Number(d)])
+      .filter(([x]) => x > 0 && x < 1)
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cleaned = [[0, 0]];
+    for (const [x, d] of pts) {
+      if (Math.abs(x - cleaned[cleaned.length - 1][0]) < 1e-6) cleaned[cleaned.length - 1] = [x, d];
+      else cleaned.push([x, d]);
+    }
+    cleaned.push([1, 0]);
+    if (cleaned.length === 2) return () => 0;
+    return fritschCarlson(cleaned, false);
+  }
+
+  // Fritsch-Carlson monotone cubic spline through [[x, y], ...] in [0,1]
+  function buildMonotoneSpline(points) {
+    const pts = points
+      .map(([x, y]) => [clamp01(Number(x)), clamp01(Number(y))])
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cleaned = [];
+    for (const [x, y] of pts) {
+      if (cleaned.length && Math.abs(x - cleaned[cleaned.length - 1][0]) < 1e-6) cleaned[cleaned.length - 1] = [x, y];
+      else cleaned.push([x, y]);
+    }
+    if (!cleaned.length) return (x) => x;
+    if (cleaned[0][0] > 0) cleaned.unshift([0, 0]);
+    if (cleaned[cleaned.length - 1][0] < 1) cleaned.push([1, 1]);
+
+    return fritschCarlson(cleaned, true);
   }
 
   // Saturation gain of the per-channel curve at an input level: its log-log slope in
@@ -164,7 +186,22 @@
     };
   }
 
-  const api = { pqToNits, nitsToPq, buildMonotoneSpline, evaluateSliders, makeCurve, saturationGain };
+  // R, G, B curves (before the RGB gains): brightness curve + each channel's offset, clamped.
+  // Mirror of evaluate_channel_curves. Returns {r, g, b, main} evaluators.
+  function makeChannelCurves(cfg) {
+    const main = makeCurve(cfg);
+    const cp = cfg.channel_points || {};
+    const out = { main };
+    for (const ch of ["r", "g", "b"]) {
+      const off = buildOffsetSpline(cp[ch]);
+      out[ch] = (pqIn) => { const x = clamp01(pqIn); return clamp01(main(x) + off(x)); };
+    }
+    return out;
+  }
+  const hasChannelPoints = (cfg) => ["r", "g", "b"].some((ch) => (cfg.channel_points?.[ch] || []).length);
+
+  const api = { pqToNits, nitsToPq, buildMonotoneSpline, buildOffsetSpline, evaluateSliders, makeCurve,
+    makeChannelCurves, hasChannelPoints, saturationGain };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.HDRCurve = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

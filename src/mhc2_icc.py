@@ -275,24 +275,8 @@ def srgb_oetf(lin: float) -> float:
 # ---------------------------------------------------------------------------
 # Monotone Cubic Hermite Spline (Fritsch-Carlson) for smooth overshoot-free curves
 # ---------------------------------------------------------------------------
-def build_monotone_spline(points: Sequence[Tuple[float, float]]):
-    """Return an evaluator f(x) using Fritsch-Carlson monotone cubic interpolation."""
-    pts = sorted([(max(0.0, min(1.0, float(x))), max(0.0, min(1.0, float(y)))) for x, y in points])
-    # Deduplicate close x values
-    cleaned: List[Tuple[float, float]] = []
-    for x, y in pts:
-        if cleaned and abs(x - cleaned[-1][0]) < 1e-6:
-            cleaned[-1] = (x, y)
-        else:
-            cleaned.append((x, y))
-
-    if not cleaned:
-        return lambda x: x
-    if cleaned[0][0] > 0.0:
-        cleaned.insert(0, (0.0, 0.0))
-    if cleaned[-1][0] < 1.0:
-        cleaned.append((1.0, 1.0))
-
+def _fritsch_carlson(cleaned: List[Tuple[float, float]], clamp: bool):
+    """Monotone cubic Hermite through sorted, de-duplicated points (no overshoot between them)."""
     n = len(cleaned)
     if n == 2:
         (x0, y0), (x1, y1) = cleaned
@@ -355,9 +339,49 @@ def build_monotone_spline(points: Sequence[Tuple[float, float]]):
         h01 = -2.0 * t3 + 3.0 * t2
         h11 = t3 - t2
         val = h00 * ys[i] + h10 * h * m[i] + h01 * ys[i + 1] + h11 * h * m[i + 1]
-        return max(0.0, min(1.0, val))
+        return max(0.0, min(1.0, val)) if clamp else val
 
     return evaluate
+
+
+def build_offset_spline(points) -> "callable":
+    """Per-channel offset (PQ) from the brightness curve, through [(x, offset), ...].
+
+    Fixed at 0 at black and at peak (x = 0 and 1), so black stays black and highlights pass 1:1.
+    No 0..1 clamp: offsets are negative or positive. Monotone pieces, so no overshoot between points.
+    """
+    pts = sorted((float(x), float(d)) for x, d in points if 0.0 < float(x) < 1.0)
+    cleaned: List[Tuple[float, float]] = [(0.0, 0.0)]
+    for x, d in pts:
+        if abs(x - cleaned[-1][0]) < 1e-6:
+            cleaned[-1] = (x, d)
+        else:
+            cleaned.append((x, d))
+    cleaned.append((1.0, 0.0))
+    if len(cleaned) == 2:
+        return lambda x: 0.0
+    return _fritsch_carlson(cleaned, clamp=False)
+
+
+def build_monotone_spline(points: Sequence[Tuple[float, float]]):
+    """Return an evaluator f(x) using Fritsch-Carlson monotone cubic interpolation."""
+    pts = sorted([(max(0.0, min(1.0, float(x))), max(0.0, min(1.0, float(y)))) for x, y in points])
+    # Deduplicate close x values
+    cleaned: List[Tuple[float, float]] = []
+    for x, y in pts:
+        if cleaned and abs(x - cleaned[-1][0]) < 1e-6:
+            cleaned[-1] = (x, y)
+        else:
+            cleaned.append((x, y))
+
+    if not cleaned:
+        return lambda x: x
+    if cleaned[0][0] > 0.0:
+        cleaned.insert(0, (0.0, 0.0))
+    if cleaned[-1][0] < 1.0:
+        cleaned.append((1.0, 1.0))
+
+    return _fritsch_carlson(cleaned, clamp=True)
 
 
 # ---------------------------------------------------------------------------
@@ -390,6 +414,10 @@ class ProfileConfig:
     control_points: List[Tuple[float, float]] = field(
         default_factory=lambda: [(0.0, 0.0), (0.15, 0.15), (0.35, 0.35), (0.58, 0.58), (0.75, 0.75), (1.0, 1.0)]
     )
+
+    # 4b. Per-channel curves: points [(in_pq, offset_pq), ...] per channel, stored as offsets from
+    #     the brightness curve (so they follow it when it changes). Channel = curve + offset, clamped.
+    channel_points: dict = field(default_factory=lambda: {"r": [], "g": [], "b": []})
 
     # 5. Per-channel fine gain (white balance)
     r_gain: float = 1.0
@@ -436,6 +464,7 @@ class ProfileConfig:
                 setattr(cfg, key, val)
         if "control_points" in data and data["control_points"]:
             cfg.control_points = [(float(p[0]), float(p[1])) for p in data["control_points"]]
+        cfg.channel_points = _valid_channel_points(data.get("channel_points"))
         if "custom_primaries" in data and isinstance(data["custom_primaries"], dict):
             cfg.custom_primaries = data["custom_primaries"]
         cfg.base_matrix = _valid_matrix(data.get("base_matrix"))
@@ -477,6 +506,23 @@ def _smoothstep(edge0: float, edge1: float, x: float) -> float:
         return 1.0 if x >= edge1 else 0.0
     t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
     return t * t * (3.0 - 2.0 * t)
+
+
+def _valid_channel_points(data) -> dict:
+    """{"r": [[x, offset], ...], ...} from untrusted input; bad entries are dropped."""
+    out = {"r": [], "g": [], "b": []}
+    if not isinstance(data, dict):
+        return out
+    for ch in out:
+        for p in data.get(ch) or []:
+            try:
+                x, d = float(p[0]), float(p[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+            if math.isfinite(x) and math.isfinite(d) and 0.0 < x < 1.0:
+                out[ch].append([x, max(-1.0, min(1.0, d))])
+        out[ch].sort()
+    return out
 
 
 def evaluate_sliders_only(pq_in: float, cfg: ProfileConfig) -> float:
@@ -535,6 +581,13 @@ def evaluate_pq_curve(pq_in: float, cfg: ProfileConfig, spline_fn) -> float:
     return max(0.0, min(1.0, pq_out))
 
 
+def evaluate_channel_curves(pq_in: float, cfg: ProfileConfig, spline_fn, offsets) -> Tuple[float, float, float]:
+    """R, G, B curve outputs before the RGB gains: brightness curve + each channel's offset, clamped."""
+    base = evaluate_pq_curve(pq_in, cfg, spline_fn)
+    x = max(0.0, min(1.0, pq_in))
+    return tuple(max(0.0, min(1.0, base + f(x))) for f in offsets)
+
+
 def generate_luts(cfg: ProfileConfig) -> Tuple[List[float], List[float], List[float]]:
     """Generate 3 per-channel 1D LUTs of length cfg.lut_size in [0.0, 1.0]."""
     n = cfg.lut_size
@@ -546,19 +599,16 @@ def generate_luts(cfg: ProfileConfig) -> Tuple[List[float], List[float], List[fl
 
     gains = (cfg.r_gain, cfg.g_gain, cfg.b_gain)
     has_gain = any(abs(g - 1.0) > 1e-4 for g in gains)
+    offsets = [build_offset_spline(cfg.channel_points.get(ch) or []) for ch in ("r", "g", "b")]
 
     for i in range(n):
         pq_in = i / (n - 1)
         base_pq = evaluate_pq_curve(pq_in, cfg, spline_fn)
-        if not has_gain or base_pq <= 0.0:
-            r_lut.append(base_pq)
-            g_lut.append(base_pq)
-            b_lut.append(base_pq)
-        else:
-            base_nits = pq_to_nits(base_pq)
-            r_lut.append(nits_to_pq(min(_PQ_MAX_NITS, base_nits * gains[0])))
-            g_lut.append(nits_to_pq(min(_PQ_MAX_NITS, base_nits * gains[1])))
-            b_lut.append(nits_to_pq(min(_PQ_MAX_NITS, base_nits * gains[2])))
+        for lut, offset, gain in zip((r_lut, g_lut, b_lut), offsets, gains):
+            ch_pq = max(0.0, min(1.0, base_pq + offset(pq_in)))
+            if has_gain and ch_pq > 0.0:
+                ch_pq = nits_to_pq(min(_PQ_MAX_NITS, pq_to_nits(ch_pq) * gain))
+            lut.append(ch_pq)
 
     return r_lut, g_lut, b_lut
 

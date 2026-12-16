@@ -73,6 +73,12 @@
           <button class="tab" data-view="profiles">Profiles</button>
         </div>
         <div class="card-tools curve-only">
+          <div class="segmented seg-xs" id="curveChannel" title="Edit the brightness curve, or the red, green or blue curve. Color points keep their offset from the brightness curve and move with it.">
+            <button data-ch="main" class="active">All</button>
+            <button data-ch="r">R</button>
+            <button data-ch="g">G</button>
+            <button data-ch="b">B</button>
+          </div>
           <label class="toggle" title="Show how much the curve changes saturation at each brightness">
             <input type="checkbox" id="showSat" /> Saturation
           </label>
@@ -149,6 +155,7 @@
       <div class="patterns-wrap hidden" id="calibrateWrap">
         <div class="pattern-controls">
           <span id="calTarget">Near-black tools. They change the curve and apply it live (needs Administrator).</span>
+          <button id="btnCalCheckpoint" class="btn btn-xs btn-ghost cal-checkpoint hidden" title="Undo everything the Calibrate tools changed since you started using them (only while nothing else was changed)">Back to before calibrating</button>
           <span id="calApplyState" class="cal-apply-state"></span>
         </div>
         <div class="pattern-stage cal-stage-box">
@@ -173,6 +180,22 @@
             </div>
             <div id="calBars" class="cal-bars"></div>
             <div id="calRamp" class="ramp cal-ramp"></div>
+          </div>
+          <div class="pattern-block">
+            <div class="pattern-title">Near-black tint</div>
+            <div class="pattern-note">If dark grays look greenish, pinkish, warm or cool next to the brighter gray on the right, pick that level and nudge it until it looks neutral. Brightness stays the same. This sets red, green and blue curve points (R/G/B in the curve editor) that fade back to neutral further up.</div>
+            <div id="tintPatches" class="tint-patches"></div>
+            <div class="cal-row" style="margin-top:10px">
+              <div class="segmented" id="tintLevel" title="Level to adjust"></div>
+              <div class="segmented" id="tintButtons">
+                <button data-tint="green">Greener</button>
+                <button data-tint="magenta">Pinker</button>
+                <button data-tint="warmer">Warmer</button>
+                <button data-tint="cooler">Cooler</button>
+                <button data-tint="neutral" title="Remove the tint at this level">Neutral</button>
+              </div>
+            </div>
+            <div id="tintReadout" class="cal-readout"></div>
           </div>
           <div class="pattern-block">
             <div class="pattern-title">Measure near-black (about 2 minutes)</div>
