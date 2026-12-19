@@ -1,6 +1,6 @@
 # HDRForge
 
-**Fix HDR monitor's colour and brightness in Windows.** You can create your own brightness curve, change the colours.
+**Fix HDR monitor's colour and brightness in Windows.** You can create your own brightness curve and change the colours.
 
 ### [Download the latest release](../../releases/latest)
 
