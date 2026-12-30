@@ -7,10 +7,12 @@
 # No --uac-admin manifest: hdrforge.py asks for Administrator itself on start (an unsigned exe
 # that demands admin in its manifest gets more antivirus false positives).
 #   .\src\build.ps1 -SkipTests
+#   .\src\build.ps1 -Version 1.2.0   # before the tag exists (default: the newest v* tag)
 
 param(
     [Alias("NoAdmin")][switch]$Test,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [ValidatePattern('^v?\d+\.\d+\.\d+$')][string]$Version
 )
 
 # Not "Stop": Windows PowerShell 5.1 turns a native tool's stderr logging into errors.
@@ -40,8 +42,8 @@ try {
         Set-Content $marker "compiled" -Encoding ascii
     }
 
-    # Version resource (file properties). Version comes from the newest v* tag.
-    $tag = (git describe --tags --abbrev=0 --match "v*" 2>$null)
+    # Version resource (file properties). Version comes from -Version or the newest v* tag.
+    $tag = if ($Version) { $Version } else { git describe --tags --abbrev=0 --match "v*" 2>$null }
     if (-not $tag) { $tag = "v0.0.0" }
     $n = @(($tag.TrimStart("v") -split "[.-]")[0..2] | ForEach-Object { [int]("0$_" -replace "\D", "") })
     while ($n.Count -lt 3) { $n += 0 }
