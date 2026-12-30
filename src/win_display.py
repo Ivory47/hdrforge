@@ -344,11 +344,12 @@ def apply_hdr_profile(
     icc_bytes: bytes,
     display_id: str,
     staging_dir: Path,
-    as_advanced_color: bool = True,
     *,
     mscms=None,
     color_dir: Optional[Path] = None,
     profile_name: Optional[str] = None,
+    query=None,
+    user_scope=None,
 ) -> Dict:
     """
     Install the ICC profile into Windows and associate it as the active default
@@ -360,7 +361,10 @@ def apply_hdr_profile(
     same name is dissociated and uninstalled first, because Windows will not
     overwrite it. Either way, all live profiles are removed afterwards.
 
-    `mscms` and `color_dir` can be injected for tests.
+    The profile goes into the list Windows uses for this display (per user or system-wide),
+    and success is only reported once Windows reads it back as the one in use.
+
+    `mscms`, `color_dir`, `query` and `user_scope` can be injected for tests.
     """
     if mscms is None and sys.platform != "win32":
         return {"ok": False, "error": "Live apply is only supported on Windows."}
@@ -390,7 +394,7 @@ def apply_hdr_profile(
         replaced = False
         if named and installed_path.exists() and not _file_matches(installed_path, icc_bytes):
             # Same name, new content: Windows keeps the old file unless it is removed first.
-            _dissociate_and_uninstall(mscms, active_name, color_dir, luid, source_id, as_advanced_color)
+            _dissociate_and_uninstall(mscms, active_name, color_dir, luid, source_id, True)
             replaced = True
 
         # 1. Install profile into Windows spool\drivers\color
@@ -424,49 +428,38 @@ def apply_hdr_profile(
                 "error": "Your Windows build does not expose ColorProfileAddDisplayAssociation (requires Windows 10 20H1+ / Windows 11).",
             }
 
-        # 2. Associate as default Advanced Color (HDR) profile
-        # Try CURRENT_USER first (works cleanly without UAC issues when profile is installed), then SYSTEM_WIDE
-        hr = mscms.ColorProfileAddDisplayAssociation(
-            WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
-            active_name,
-            luid,
-            source_id,
-            True,
-            bool(as_advanced_color),
-        )
-        scope_used = "current_user"
-        if hr < 0:
-            hr = mscms.ColorProfileAddDisplayAssociation(
-                WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE,
-                active_name,
-                luid,
-                source_id,
-                True,
-                bool(as_advanced_color),
-            )
-            scope_used = "system_wide"
-
+        # 2. Make it the default in the list Windows uses for this display. A display can use the
+        #    system-wide list (e.g. after Windows re-detects the monitor); a profile added to the
+        #    per-user list is then accepted but ignored.
+        scope = _display_scope(luid, source_id, user_scope)
+        scope_used = "current_user" if scope == WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER else "system_wide"
+        hr, now = _make_display_default(mscms, scope, active_name, luid, source_id, query or _query_hdr_default)
         if hr < 0:
             return {
                 "ok": False,
                 "saved_path": str(staged_path),
-                "error": f"ColorProfileAddDisplayAssociation failed (HRESULT 0x{hr & 0xFFFFFFFF:08X}).",
+                "error": f"Windows refused to use {active_name} for this display (HRESULT 0x{hr & 0xFFFFFFFF:08X}).",
+            }
+        if now != active_name:
+            return {
+                "ok": False,
+                "saved_path": str(staged_path),
+                "error": f"{active_name} was installed, but Windows still uses {now or 'no profile'} for this display.",
             }
 
         # 3. Dissociate and delete every older live profile (incl. legacy A/B names)
         removed = []
         for old in stale_live_profiles(color_dir, keep=active_name):
-            _dissociate_and_uninstall(mscms, old.name, color_dir, luid, source_id, as_advanced_color)
+            _dissociate_and_uninstall(mscms, old.name, color_dir, luid, source_id, True)
             removed.append(old.name)
         # 4. Live entries left in the display's list whose file is already gone: Windows can't
         #    remove those itself (ERROR_PROFILE_NOT_FOUND), so take them off the list directly
         if real_windows:
-            scope = (WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER if scope_used == "current_user"
-                     else WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE)
-            for name in hdr_profile_list(display_id, scope) or []:
-                if name.startswith(LIVE_PREFIXES) and name != active_name and not (color_dir / name).exists():
-                    if remove_from_hdr_list(display_id, scope, name):
-                        removed.append(name)
+            for sc in (WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE):
+                for name in hdr_profile_list(display_id, sc) or []:
+                    if name.startswith(LIVE_PREFIXES) and name != active_name and not (color_dir / name).exists():
+                        if remove_from_hdr_list(display_id, sc, name) and name not in removed:
+                            removed.append(name)
 
         return {
             "ok": True,
@@ -704,6 +697,21 @@ def _set_display_default(mscms, scope: int, name: str, luid, source_id: int) -> 
     return fn(scope, name, CPT_ICC, CPST_EXTENDED_DISPLAY_COLOR_MODE, luid, source_id)
 
 
+def _make_display_default(mscms, scope: int, name: str, luid, source_id: int, query):
+    """
+    Add an installed profile to the display's HDR list in `scope` and make it the one in use.
+    Returns (HRESULT, the profile Windows reports for that scope afterwards).
+    """
+    hr = mscms.ColorProfileAddDisplayAssociation(scope, name, luid, source_id, True, True)
+    if hr >= 0 and query(scope, luid, source_id) != name:
+        hr = _set_display_default(mscms, scope, name, luid, source_id)
+        if hr < 0 or query(scope, luid, source_id) != name:
+            # Older builds without SetDisplayDefaultAssociation: re-adding puts it at the end
+            mscms.ColorProfileRemoveDisplayAssociation(scope, name, luid, source_id, True)
+            hr = mscms.ColorProfileAddDisplayAssociation(scope, name, luid, source_id, True, True)
+    return hr, query(scope, luid, source_id)
+
+
 def _display_scope(luid, source_id: int, user_scope=None) -> int:
     return (user_scope or _query_user_scope)(luid, source_id)
 
@@ -729,17 +737,10 @@ def set_active_profile(display_id: str, name: str, *, mscms=None, color_dir: Opt
         if not hasattr(mscms, "ColorProfileAddDisplayAssociation"):
             return {"ok": False, "error": "API unavailable on this Windows build."}
         scope = _display_scope(luid, source_id, user_scope)
-        hr = mscms.ColorProfileAddDisplayAssociation(scope, name, luid, source_id, True, True)
-        if hr >= 0 and query(scope, luid, source_id) != name:
-            hr = _set_display_default(mscms, scope, name, luid, source_id)
-            if hr < 0 or query(scope, luid, source_id) != name:
-                # Older builds without SetDisplayDefaultAssociation: re-adding puts it at the end
-                mscms.ColorProfileRemoveDisplayAssociation(scope, name, luid, source_id, True)
-                hr = mscms.ColorProfileAddDisplayAssociation(scope, name, luid, source_id, True, True)
+        hr, now = _make_display_default(mscms, scope, name, luid, source_id, query)
         if hr < 0:
             return {"ok": False, "error": f"Windows refused to use {name} (HRESULT 0x{hr & 0xFFFFFFFF:08X}). "
                                           "Run HDRForge as Administrator."}
-        now = query(scope, luid, source_id)
         if now != name:
             return {"ok": False, "error": f"Windows still reports {now or 'no profile'} for this display."}
         return {"ok": True, "active": now, "message": f"{name} is now this display's HDR color profile."}

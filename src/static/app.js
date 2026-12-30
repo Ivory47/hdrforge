@@ -50,6 +50,11 @@
   // ---------------------------------------------------------------------------
   const values = Object.fromEntries(SLIDERS.map((d) => [d.id, d.def]));
   let controlPoints = DEFAULT_POINTS.map((p) => p.slice());
+  // R/G/B curve points: [in_pq, offset_pq] from the brightness curve (they follow it when it changes)
+  let channelPoints = { r: [], g: [], b: [] };
+  let editChannel = "main"; // which curve the editor's points belong to: main | r | g | b
+  const CH_COLORS = { r: "#d96464", g: "#5cb874", b: "#7d9be0" };
+  const CH_NAMES = { r: "Red", g: "Green", b: "Blue" };
   let displays = [];
   let presets = {};
   let builtinPresets = new Set();
@@ -63,6 +68,8 @@
 
   let lastAppliedKey = null;
   let lastFailedKey = null;
+  let appliedFile = null; // file name of the profile HDRForge applied last
+  let activeFile; // what Windows uses for the selected display now: a name, null = none, undefined = unknown
   let applying = false;
   let autoTimer = null;
 
@@ -234,6 +241,8 @@
       name: $("profile_name").value.trim() || "Custom HDR",
       lut_size: 4096,
       control_points: controlPoints.map((p) => [Number(p[0].toFixed(5)), Number(p[1].toFixed(5))]),
+      channel_points: Object.fromEntries(["r", "g", "b"].map((ch) =>
+        [ch, channelPoints[ch].map((p) => [Number(p[0].toFixed(6)), Number(p[1].toFixed(6))])])),
       color_preset: $("color_preset").value,
       gamut_mode: $("gamut_mode").value,
       custom_primaries: {
@@ -263,6 +272,11 @@
     controlPoints = Array.isArray(cfg.control_points) && cfg.control_points.length >= 2
       ? cfg.control_points.map((p) => [Number(p[0]), Number(p[1])]).sort((a, b) => a[0] - b[0])
       : DEFAULT_POINTS.map((p) => p.slice());
+    const cp = cfg.channel_points || {};
+    channelPoints = Object.fromEntries(["r", "g", "b"].map((ch) => [ch, (Array.isArray(cp[ch]) ? cp[ch] : [])
+      .map((p) => [Number(p[0]), Number(p[1])])
+      .filter(([x, d]) => x > 0 && x < 1 && Number.isFinite(d))
+      .sort((a, b) => a[0] - b[0])]));
     selectedIdx = -1;
     onChange();
   }
@@ -274,26 +288,28 @@
   const HISTORY_MAX = 200;
   const HISTORY_IDLE_MS = 350;
   const undoStack = [], redoStack = [];
-  let histCurrent = null;   // JSON of the last committed state
+  // Entries are { json, calBase }. calBase: set when a Calibrate change made this state, the settings
+  // (JSON) from before that run of Calibrate changes; any other edit ends the run (null).
+  let histCurrent = null;   // the last committed state
   let histTimer = null;
   let restoringHistory = false;
 
   function resetHistory() {
     undoStack.length = 0;
     redoStack.length = 0;
-    histCurrent = JSON.stringify(getConfig());
+    histCurrent = { json: JSON.stringify(getConfig()), calBase: null };
     updateHistoryButtons();
   }
-  function commitHistory() {
+  function commitHistory(calBase = null) {
     clearTimeout(histTimer);
     histTimer = null;
     if (histCurrent === null) return;
     const now = JSON.stringify(getConfig());
-    if (now === histCurrent) return;
+    if (now === histCurrent.json) return updateHistoryButtons();
     undoStack.push(histCurrent);
     if (undoStack.length > HISTORY_MAX) undoStack.shift();
     redoStack.length = 0;
-    histCurrent = now;
+    histCurrent = { json: now, calBase };
     updateHistoryButtons();
   }
   function scheduleHistory() {
@@ -310,13 +326,14 @@
     histCurrent = from.pop();
     restoringHistory = true;
     try {
-      const cfg = JSON.parse(histCurrent);
+      const cfg = JSON.parse(histCurrent.json);
       applyConfigToUI(cfg);
       if (!cfg.name) $("profile_name").value = "";
     } finally {
       restoringHistory = false;
     }
     updateHistoryButtons();
+    updateCalState();
   }
   const undoEdit = () => stepHistory(undoStack, redoStack, "undo");
   const redoEdit = () => stepHistory(redoStack, undoStack, "redo");
@@ -372,6 +389,7 @@
       preset: $("presetSelect").value,
       auto_apply: { enabled: $("autoApply").checked, interval_s: autoInterval() },
       last_applied: lastAppliedKey,
+      applied_file: appliedFile,
     };
   }
   function scheduleSave() {
@@ -405,12 +423,54 @@
     p.className = `pill pill-${kind}`;
   }
 
+  // True while Windows uses another profile than the one HDRForge applied to this display (picked in
+  // Windows settings, the Profiles tab or another app). Auto-apply then stays out of the way until the
+  // HDRForge profile is selected again or the user clicks Apply Live.
+  function steppedDown() {
+    if (!lastAppliedKey || activeFile === undefined) return false;
+    if (JSON.parse(lastAppliedKey).d !== $("displaySelect").value) return false;
+    const now = (activeFile || "").toLowerCase();
+    return !now.startsWith("hdrforge_live_") && now !== (appliedFile || "").toLowerCase();
+  }
+  const steppedDownText = () => `Windows is using ${activeFile || "no HDR profile"}. Click Apply Live to switch back to HDRForge.`;
+
+  let activeRun = 0;
+  async function refreshActive() {
+    const displayId = $("displaySelect").value;
+    if (applying || !displayId) return;
+    const run = ++activeRun;
+    let data = null;
+    try {
+      data = await (await fetch(`/api/active?display=${encodeURIComponent(displayId)}`, { cache: "no-store" })).json();
+    } catch { /* server busy or restarting: keep the last known state */ }
+    if (run !== activeRun || applying || !data || !data.ok || displayId !== $("displaySelect").value) return;
+    if (data.active === activeFile) return;
+    const was = steppedDown();
+    activeFile = data.active;
+    if (steppedDown() && !was) toast(steppedDownText(), false, 7000);
+    updateApplyState();
+    if (currentView === "profiles") refreshProfiles();
+  }
+  function setApplied(key, file) {
+    activeRun++; // drop an answer that was asked for before this apply
+    lastAppliedKey = key;
+    lastFailedKey = null;
+    appliedFile = activeFile = file;
+  }
+
   function updateApplyState() {
+    updateCalState();
     if (applying) return setPill("Applying…", "busy");
     if (!$("displaySelect").value) return setPill("No display", "idle");
     const key = applyKey();
-    if (key === lastAppliedKey) return setPill("Applied ✓", "ok");
+    $("applyState").title = "";
     if (key === lastFailedKey) return setPill("Apply failed", "err");
+    if (steppedDown()) {
+      setPill("Other profile in use", "pending");
+      $("applyState").title = steppedDownText();
+      return;
+    }
+    if (key === lastAppliedKey) return setPill("Applied ✓", "ok");
     if (lastAppliedKey === null) return setPill("Not applied", "idle");
     setPill($("autoApply").checked ? "Changes → auto-apply" : "Unapplied changes", "pending");
   }
@@ -434,8 +494,7 @@
       });
       const data = await res.json();
       if (data.ok) {
-        lastAppliedKey = key;
-        lastFailedKey = null;
+        setApplied(key, data.profile_name);
         if (!auto) toast(data.message || "Profile applied.");
         scheduleSave();
       } else {
@@ -452,10 +511,15 @@
     }
   }
 
-  function autoTick() {
-    if (!$("autoApply").checked || applying || !$("displaySelect").value) return;
-    const key = applyKey();
-    if (key === lastAppliedKey || key === lastFailedKey) return; // nothing changed
+  async function autoTick() {
+    const nothingToDo = () => {
+      const key = applyKey();
+      return !$("autoApply").checked || applying || !$("displaySelect").value
+        || key === lastAppliedKey || key === lastFailedKey;
+    };
+    if (nothingToDo()) return;
+    await refreshActive(); // the user may have just picked another profile in Windows
+    if (nothingToDo() || steppedDown()) return;
     doApply(true);
   }
 
@@ -557,11 +621,22 @@
     return clamp(C.evaluateSliders(x, cfg) + y - x, 0, 1);
   }
 
+  // Where point i of the curve being edited is drawn: the main curve's points sit on the final
+  // curve; a channel point sits at the brightness curve plus its offset (clamped to 0..1)
+  const editingMain = () => editChannel === "main";
+  const activePoints = () => (editingMain() ? controlPoints : channelPoints[editChannel]);
+  function pointY(i, cfg, main) {
+    if (editingMain()) return pointFinalY(i, cfg);
+    const [x, d] = channelPoints[editChannel][i];
+    return clamp(main(x) + d, 0, 1);
+  }
+
   function hitTest(cx, cy) {
     const cfg = getConfig();
+    const main = C.makeCurve(cfg);
     let best = -1, bestD = HIT_RADIUS;
-    controlPoints.forEach(([x], i) => {
-      const fy = pointFinalY(i, cfg);
+    activePoints().forEach(([x], i) => {
+      const fy = pointY(i, cfg, main);
       if (x > maxPq() + 1e-9 || fy > maxPq() + 1e-9) return;
       const [px, py] = toPx(x, fy);
       const d = Math.hypot(cx - px, cy - py);
@@ -570,10 +645,27 @@
     return best;
   }
 
-  const isEndpoint = (i) => i === 0 || i === controlPoints.length - 1;
+  function setEditChannel(ch) {
+    editChannel = ch in CH_NAMES ? ch : "main";
+    selectedIdx = hoverIdx = dragIdx = -1;
+    document.querySelectorAll("#curveChannel button").forEach((b) => b.classList.toggle("active", b.dataset.ch === editChannel));
+    $("btnResetPoints").title = editingMain() ? "Reset points" : `Remove all ${CH_NAMES[editChannel].toLowerCase()} points`;
+    updateReadout();
+    requestDraw();
+  }
+
+  const isEndpoint = (i) => editingMain() && (i === 0 || i === controlPoints.length - 1);
 
   function movePoint(i, x, finalY) {
     const cfg = getConfig();
+    if (!editingMain()) {
+      // A channel point stores its offset from the brightness curve, so it moves with that curve
+      const pts = channelPoints[editChannel];
+      x = clamp(x, (pts[i - 1] ? pts[i - 1][0] : 0) + 0.004, (pts[i + 1] ? pts[i + 1][0] : 1) - 0.004);
+      pts[i] = [x, clamp(finalY - C.makeCurve(cfg)(x), -1, 1)];
+      onChange();
+      return;
+    }
     if (i === 0) x = 0;
     else if (i === controlPoints.length - 1) x = 1;
     else x = clamp(x, controlPoints[i - 1][0] + 0.004, controlPoints[i + 1][0] - 0.004);
@@ -584,16 +676,17 @@
 
   // Insert a control point at input x whose final output is finalY; returns its index
   function addPoint(x, finalY) {
-    controlPoints.push([x, x]);
-    controlPoints.sort((a, b) => a[0] - b[0]);
-    const idx = controlPoints.findIndex((p) => p[0] === x);
+    const pts = activePoints();
+    pts.push([x, editingMain() ? x : 0]);
+    pts.sort((a, b) => a[0] - b[0]);
+    const idx = pts.findIndex((p) => p[0] === x);
     movePoint(idx, x, finalY);
     return idx;
   }
 
   function deletePoint(i) {
     if (i < 0 || isEndpoint(i)) return;
-    controlPoints.splice(i, 1);
+    activePoints().splice(i, 1);
     selectedIdx = -1;
     hoverIdx = -1;
     onChange();
@@ -614,7 +707,8 @@
       const [x, yCursor] = fromPx(cx, cy);
       if (x <= 0.002 || x >= 0.998) return;
       // Snap onto the curve when clicking close to it, otherwise put the point at the cursor
-      const curveY = C.makeCurve(getConfig())(x);
+      const cfgNow = getConfig();
+      const curveY = editingMain() ? C.makeCurve(cfgNow)(x) : C.makeChannelCurves(cfgNow)[editChannel](x);
       const finalY = Math.abs(toPx(x, curveY)[1] - cy) < 14 ? curveY : yCursor;
       idx = addPoint(x, finalY);
     }
@@ -630,7 +724,7 @@
     if (dragIdx >= 0) {
       const [x, y] = fromPx(cx, cy);
       movePoint(dragIdx, x, y);
-      hoverPx = controlPoints[dragIdx][0];
+      hoverPx = activePoints()[dragIdx][0];
     } else {
       hoverIdx = hitTest(cx, cy);
       curveCanvas.style.cursor = hoverIdx >= 0 ? "grab" : "crosshair";
@@ -671,13 +765,13 @@
     }
     const step = (e.shiftKey ? 0.01 : 0.002) * maxPq();
     const cfg = getConfig();
-    const x = controlPoints[selectedIdx][0];
-    const fy = pointFinalY(selectedIdx, cfg);
+    const x = activePoints()[selectedIdx][0];
+    const fy = pointY(selectedIdx, cfg, C.makeCurve(cfg));
     const moves = { ArrowUp: [0, step], ArrowDown: [0, -step], ArrowLeft: [-step, 0], ArrowRight: [step, 0] };
     if (moves[e.key]) {
       e.preventDefault();
       movePoint(selectedIdx, x + moves[e.key][0], clamp(fy + moves[e.key][1], 0, 1));
-      hoverPx = controlPoints[selectedIdx][0];
+      hoverPx = activePoints()[selectedIdx][0];
       updateReadout();
     } else if (e.key === "Escape") {
       selectedIdx = -1;
@@ -696,6 +790,7 @@
     }
     const x = C.nitsToPq(r.nits);
     pickedPq = x;
+    setEditChannel("main"); // a picked level becomes a brightness-curve point
     let idx = controlPoints.findIndex((p) => Math.abs(p[0] - x) < 0.004);
     let added = false;
     if (idx < 0) {
@@ -727,6 +822,14 @@
       return;
     }
     const inN = C.pqToNits(hoverPx);
+    if (!editingMain()) {
+      const chs = C.makeChannelCurves(getConfig());
+      const mainN = C.pqToNits(chs.main(hoverPx)), chN = C.pqToNits(chs[editChannel](hoverPx));
+      const rel = mainN > 0 ? (chN / mainN - 1) * 100 : 0;
+      $("hoverReadout").textContent = `${CH_NAMES[editChannel]}: ${fmtNits(inN)} nits → ${fmtNits(chN)} nits`
+        + ` (${rel >= 0 ? "+" : ""}${rel.toFixed(1)}% vs the brightness curve)`;
+      return;
+    }
     const outN = C.pqToNits(C.makeCurve(getConfig())(hoverPx));
     const pct = inN > 0 ? ((outN / inN - 1) * 100) : 0;
     const label = dragIdx >= 0 ? "Point" : "Curve";
@@ -846,8 +949,8 @@
     ctx.beginPath();
     ctx.rect(PAD.l, PAD.t - 2, pw, ph + 4);
     ctx.clip();
-    ctx.strokeStyle = "#e8e8e8";
-    ctx.lineWidth = 2.3;
+    ctx.strokeStyle = editingMain() ? "#e8e8e8" : "rgba(232,232,232,0.55)";
+    ctx.lineWidth = editingMain() ? 2.3 : 1.6;
     ctx.beginPath();
     const n = Math.max(2, Math.round(pw));
     for (let i = 0; i <= n; i++) {
@@ -856,6 +959,24 @@
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     }
     ctx.stroke();
+    // R/G/B curves, where they differ from the brightness curve or while editing one
+    if (!editingMain() || C.hasChannelPoints(cfg)) {
+      const chs = C.makeChannelCurves(cfg);
+      for (const ch of ["r", "g", "b"]) {
+        if (ch !== editChannel && !channelPoints[ch].length) continue;
+        ctx.strokeStyle = CH_COLORS[ch];
+        ctx.globalAlpha = ch === editChannel ? 1 : 0.6;
+        ctx.lineWidth = ch === editChannel ? 1.8 : 1.2;
+        ctx.beginPath();
+        for (let i = 0; i <= n; i++) {
+          const x = (i / n) * mp;
+          const [px, py] = toPx(x, chs[ch](x));
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
     ctx.restore();
 
     // Hover guide
@@ -867,15 +988,15 @@
       ctx.beginPath(); ctx.arc(gx, gy, 3, 0, Math.PI * 2); ctx.fill();
     }
 
-    // Control points
-    controlPoints.forEach(([x], i) => {
-      const fy = pointFinalY(i, cfg);
+    // Control points of the curve being edited
+    activePoints().forEach(([x], i) => {
+      const fy = pointY(i, cfg, curve);
       if (x > mp + 1e-9 || fy > mp + 1e-9) return;
       const [px, py] = toPx(x, fy);
       const active = i === dragIdx || i === selectedIdx;
       ctx.beginPath();
       ctx.arc(px, py, active ? 6.5 : i === hoverIdx ? 6 : 5, 0, Math.PI * 2);
-      ctx.fillStyle = isEndpoint(i) ? "#d99b38" : active ? "#ffffff" : "#d4d4d4";
+      ctx.fillStyle = isEndpoint(i) ? "#d99b38" : !editingMain() ? CH_COLORS[editChannel] : active ? "#ffffff" : "#d4d4d4";
       ctx.fill();
       ctx.lineWidth = 1.75;
       ctx.strokeStyle = active ? "#d99b38" : "#0c0c0c";
@@ -1262,6 +1383,374 @@
     setInterval(recheck, 3000);
   }
 
+  // ---------------------------------------------------------------------------
+  // Calibrate tab: near-black tools (math in static/calibrate.js)
+  // ---------------------------------------------------------------------------
+  const K = window.HDRCalibrate;
+  const CAL_BARS = 16;
+  const calOpt = { top: 5, dir: -1, amount: 0.15, reach: 0.03 }; // reach: PQ distance to each side
+  const TINT_LEVELS = [0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];
+  const TINT_REF = 20; // brighter gray to compare the hue against
+  let tintLevel = 0.1;
+  const calSdr = () => {
+    const sdr = patternTarget && patternTarget.sdr_white_nits;
+    return sdr ? `&sdr=${+sdr.toFixed(2)}` : "";
+  };
+  const fmtLevel = (n) => (n === 0 ? "0" : n < 0.1 ? n.toFixed(3) : n < 1 ? n.toFixed(2) : n < 10 ? n.toFixed(1) : n.toFixed(0));
+  const calLevels = () => Array.from({ length: CAL_BARS }, (_, i) => C.pqToNits((i / (CAL_BARS - 1)) * C.nitsToPq(calOpt.top)));
+
+  function renderCalibrate() {
+    const bars = $("calBars"), ramp = $("calRamp");
+    bars.innerHTML = "";
+    ramp.innerHTML = "";
+    if (isFirefox) {
+      $("calTarget").textContent = "Firefox can't show HDR images. Open HDRForge in Edge or Chrome to use these tools.";
+      return;
+    }
+    const t = patternTarget;
+    $("calTarget").textContent = t && t.hdr === false
+      ? `This window is on ${t.label}, which isn't in HDR mode. Move it to the HDR monitor you are calibrating.`
+      : "Near-black tools for the monitor this window is on. They change the curve and apply it live (needs Administrator).";
+    const levels = calLevels();
+    bars.style.gridTemplateColumns = `repeat(${CAL_BARS}, 1fr)`;
+    levels.forEach((n, i) => {
+      const cell = document.createElement("div");
+      cell.className = "cal-bar";
+      cell.dataset.nits = n;
+      cell.title = i ? `${fmtLevel(n)} nits` : "Black";
+      const img = document.createElement("img");
+      img.className = "hdr";
+      img.src = `/api/hdr/solid.png?c=${n},${n},${n}${calSdr()}`;
+      const lbl = document.createElement("span");
+      lbl.textContent = fmtLevel(n);
+      cell.append(img, lbl);
+      bars.append(cell);
+    });
+    const img = document.createElement("img");
+    img.className = "hdr";
+    img.src = `/api/hdr/ramp.png?from=0&to=${calOpt.top}&w=1600${calSdr()}`;
+    const scale = document.createElement("div");
+    scale.className = "ramp-scale";
+    scale.innerHTML = `<span>0</span><span>${calOpt.top} nits</span>`;
+    ramp.append(img, scale);
+
+    const tp = $("tintPatches");
+    tp.innerHTML = "";
+    const patch = (n, label) => {
+      const cell = document.createElement("div");
+      const im = document.createElement("img");
+      im.className = "hdr";
+      im.src = `/api/hdr/solid.png?c=${n},${n},${n}${calSdr()}`;
+      const sp = document.createElement("span");
+      sp.textContent = label;
+      cell.append(im, sp);
+      return cell;
+    };
+    TINT_LEVELS.forEach((n) => tp.append(patch(n, fmtLevel(n))));
+    tp.append(document.createElement("div"), patch(TINT_REF, `${TINT_REF} ref`));
+    const lv = $("tintLevel");
+    lv.innerHTML = "";
+    for (const n of TINT_LEVELS) {
+      const b = document.createElement("button");
+      b.dataset.nits = n;
+      b.textContent = fmtLevel(n);
+      b.classList.toggle("active", n === tintLevel);
+      lv.append(b);
+    }
+    updateTintReadout();
+    updateCalState();
+  }
+
+  function updateTintReadout() {
+    const t = K.tintAt(getConfig(), tintLevel);
+    const f = (v) => `${v >= 1 ? "+" : ""}${((v - 1) * 100).toFixed(1)}%`;
+    $("tintReadout").textContent = `At ${fmtLevel(tintLevel)} nits: red ${f(t.r)} · green ${f(t.g)} · blue ${f(t.b)}`;
+  }
+
+  // One Calibrate change = one undo step, tagged with the settings from before this run of them, so
+  // "Back to before calibrating" keeps working after undo and redo (see histCurrent)
+  function calChange(apply) {
+    commitHistory(); // a pending slider edit is its own step, not part of calibrating
+    const base = histCurrent.calBase ?? histCurrent.json;
+    apply();
+    commitHistory(base);
+    updateCalState();
+    calApply();
+  }
+  function calRestoreCheckpoint() {
+    commitHistory();
+    if (!histCurrent.calBase) return;
+    applyConfigToUI(JSON.parse(histCurrent.calBase));
+    commitHistory();
+    renderCalibrate();
+    calApply();
+    toast("Back to the settings from before calibrating.", false, 2500);
+  }
+
+  function updateCalState() {
+    const el = $("calApplyState");
+    if (!el) return;
+    const canReset = histCurrent && histCurrent.calBase && histCurrent.json === JSON.stringify(getConfig());
+    $("btnCalCheckpoint").classList.toggle("unavailable", !canReset);
+    if (currentView === "calibrate") { updateTintReadout(); updateCalReach(); }
+    const key = applyKey();
+    const [text, cls] = applying ? ["Applying…", ""]
+      : key === lastFailedKey ? ["Apply failed", "err"]
+      : steppedDown() ? ["Paused", ""]
+      : key === lastAppliedKey ? ["Applied ✓", "ok"]
+      : ["Not applied", ""];
+    el.textContent = text;
+    el.title = text === "Paused" ? steppedDownText() : "";
+    el.className = `cal-apply-state ${cls}`;
+  }
+
+  // Apply the editor's settings now (after an apply that is still running)
+  let calApplyRun = 0;
+  async function calApply() {
+    const run = ++calApplyRun;
+    while (applying) await sleep(100);
+    await refreshActive();
+    if (run !== calApplyRun) return;
+    if (steppedDown()) return toast(steppedDownText(), false, 7000);
+    if (applyKey() === lastAppliedKey) return;
+    await doApply(true);
+    updateCalState();
+  }
+
+  // What a click at the hovered level changes: a hill over the ramp, a line under each bar, and the
+  // numbers. Only shown while hovering, or while using Reach (then for the last clicked level).
+  let calHover = null, calPin = null, calReachUsed = false;
+  const CAL_MIN_NITS = 0.0005; // anything darker counts as black
+  const signedPct = (g) => `${g < 1 ? "\u2212" : "+"}${Math.abs((g - 1) * 100).toFixed(0)}%`;
+  function updateCalReach() {
+    const show = calHover !== null || calReachUsed;
+    $("calLevels").classList.toggle("show-reach", show);
+    if (!show) return; // keeps its last shape while fading out
+    const top = C.nitsToPq(calOpt.top);
+    const nits = calHover ?? calPin ?? C.pqToNits(top * 0.4);
+    if (nits <= CAL_MIN_NITS) { // black: nothing to change, so a marker but no hill
+      $("calHill").setAttribute("points", "");
+      for (const k of ["x1", "x2"]) $("calHillMid").setAttribute(k, 1);
+      $("calBars").querySelectorAll(".cal-bar").forEach((b) => b.style.setProperty("--w", 0));
+      $("calReachText").textContent = "0 nits: black always stays black";
+      return;
+    }
+    const x0 = C.nitsToPq(nits), ch = K.levelChange(getConfig(), nits, calOpt);
+    const W = 1000, H = 30, pts = [];
+    for (let i = 0; i <= 60; i++) {
+      const x = ch.lo + ((ch.hi - ch.lo) * i) / 60;
+      pts.push(`${((x / top) * W).toFixed(1)},${(H - ch.weight(x) * (H - 2)).toFixed(1)}`);
+    }
+    const px = (x) => ((x / top) * W).toFixed(1);
+    $("calHill").setAttribute("points", `${px(ch.lo)},${H} ${pts.join(" ")} ${px(ch.hi)},${H}`);
+    for (const [k, v] of [["x1", px(x0)], ["x2", px(x0)]]) $("calHillMid").setAttribute(k, v);
+    $("calBars").querySelectorAll(".cal-bar").forEach((b) => {
+      b.style.setProperty("--w", ch.weight(C.nitsToPq(Number(b.dataset.nits))).toFixed(3));
+    });
+    const low = C.pqToNits(ch.lo);
+    $("calReachText").textContent = `${fmtLevel(nits)} nits ${signedPct(ch.gain(x0))}, `
+      + `${low <= CAL_MIN_NITS ? "fading out at black" : `unchanged below ${fmtLevel(low)}`} and above ${fmtLevel(C.pqToNits(ch.hi))} nits`
+      + (ch.pushed ? " (pushing neighbours along)" : "");
+  }
+
+  function calFixAt(nits) {
+    if (!(nits > CAL_MIN_NITS)) return toast("Click a level above black.", false, 1800);
+    calPin = nits;
+    calChange(() => {
+      controlPoints = K.adjustLevel(getConfig(), nits, calOpt).control_points.map((p) => p.slice());
+      selectedIdx = -1;
+      onChange();
+    });
+  }
+
+  // --- Measurement wizard (VISUAL_CALIBRATION.md): match a solid patch to a lit/black pixel pattern
+  const WIZ = { anchor: 100, block: 2, size: 480, patch: 160, steps: 11 };
+  let wiz = null; // { cfg, matches: [{input, actual}], value, target, refInput }
+  const wizMeasuring = () => wiz && !$("calHud").classList.contains("hidden");
+
+  async function startWizard() {
+    if (isFirefox) return toast("The measurement needs Edge or Chrome (HDR images).", true, 6000);
+    await refreshPatternTarget();
+    if (!patternTarget || patternTarget.hdr === false) return toast("Move this window to the HDR monitor you are calibrating first.", true, 6000);
+    if (C.makeCurve(getConfig())(0) > 0) {
+      return toast("Set Black floor offset to 0 or below first: the pattern's black pixels must stay black.", true, 7000);
+    }
+    await refreshActive();
+    if (steppedDown()) return toast(steppedDownText(), true);
+    if (applyKey() !== lastAppliedKey) {
+      toast("Applying the current settings first, so the measurement knows which curve is active…", false, 3000);
+      await calApply();
+      if (applyKey() !== lastAppliedKey) return; // doApply said why
+    }
+    wiz = { cfg: getConfig(), matches: [] };
+    const el = $("calWizard");
+    el.classList.remove("hidden");
+    $("calHud").classList.remove("hidden");
+    $("calResult").classList.add("hidden");
+    el.focus();
+    try { await el.requestFullscreen?.(); } catch { /* the fixed overlay covers the window anyway */ }
+    wizStep();
+  }
+
+  function wizLayout() {
+    const dpr = window.devicePixelRatio || 1;
+    const S = WIZ.size, P = WIZ.patch;
+    // Whole device pixels, so the pattern is shown 1:1 and never resampled
+    const left = Math.round((window.innerWidth * dpr - S) / 2);
+    const top = Math.round((window.innerHeight * dpr - S) / 2 - 40 * dpr);
+    const px = (v) => `${v / dpr}px`;
+    Object.assign($("calRef").style, { left: px(left), top: px(top), width: px(S), height: px(S) });
+    const off = (S - P) / 2;
+    Object.assign($("calPatch").style, { left: px(left + off), top: px(top + off), width: px(P), height: px(P) });
+  }
+
+  function wizStep(resumeValue) {
+    const prev = wiz.matches[wiz.matches.length - 1];
+    wiz.refInput = prev ? prev.input : WIZ.anchor;
+    wiz.target = (prev ? prev.actual : WIZ.anchor) / 2;
+    // Start where the last step's ratio predicts, so most steps need only a few presses
+    wiz.value = resumeValue ?? wiz.target * (prev ? prev.input / prev.actual : 1);
+    $("calStep").textContent = `Step ${wiz.matches.length + 1} of ${WIZ.steps}`;
+    wizLayout();
+    wizImages(true);
+    $("calRef").src = `/api/hdr/dither.png?nits=${+wiz.refInput.toPrecision(6)}&duty=0.5&block=${WIZ.block}`
+      + `&w=${WIZ.size}&h=${WIZ.size}${calSdr()}`;
+    wizPatch();
+  }
+
+  function wizImages(show) {
+    for (const id of ["calRef", "calPatch"]) {
+      $(id).classList.toggle("hidden", !show);
+      if (!show) $(id).removeAttribute("src");
+    }
+  }
+
+  function wizPatch() {
+    const v = +wiz.value.toPrecision(6);
+    const url = `/api/hdr/solid.png?c=${v},${v},${v}${calSdr()}`;
+    const pre = new Image(); // swap once loaded: no flash of black between levels
+    pre.onload = () => { if (wiz) $("calPatch").src = url; };
+    pre.src = url;
+  }
+
+  function wizAction(what, fine) {
+    if (!wiz) return;
+    if (what === "up" || what === "down") {
+      const f = fine ? 1.015 : 1.06;
+      wiz.value = clamp(what === "up" ? wiz.value * f : wiz.value / f, 0.0002, wiz.refInput * 1.5);
+      wizPatch();
+    } else if (what === "ok") {
+      wiz.matches.push({ input: wiz.value, actual: wiz.target });
+      if (wiz.matches.length >= WIZ.steps) wizResult();
+      else wizStep();
+    } else if (what === "back") {
+      const last = wiz.matches.pop();
+      if (last) wizStep(last.input);
+    } else if (what === "finish") {
+      if (wiz.matches.length) wizResult();
+      else closeWizard();
+    } else if (what === "apply") {
+      const next = K.solveMatches(wiz.cfg, wiz.matches, WIZ.anchor);
+      closeWizard();
+      calChange(() => applyConfigToUI(next));
+      document.querySelector('#viewTabs .tab[data-view="near_black"]')?.click();
+      toast("Measured curve set and being applied. Measure again to check it; the Calibrate tab can take you back.", false, 7000);
+    } else if (what === "cancel") {
+      closeWizard();
+    }
+  }
+
+  function wizResult() {
+    $("calHud").classList.add("hidden");
+    wizImages(false);
+    const body = $("calResultBody");
+    body.innerHTML = "";
+    for (const m of wiz.matches) {
+      const ratio = m.input / m.actual;
+      const verdict = ratio < 0.93 ? "shows too bright" : ratio > 1.07 ? "shows too dark" : "about right";
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${fmtLevel(m.actual)} nits</td><td>${fmtLevel(m.input)} nits</td><td>${verdict}</td>`;
+      body.append(tr);
+    }
+    $("calResultNote").textContent = "\"Sent for it\" is what the panel needed, with the current profile, to show the real level. "
+      + "Using it resets the shadow sliders and sets curve points below 100 nits; brighter levels keep their output.";
+    $("calResult").classList.remove("hidden");
+    $("calWizard").focus();
+  }
+
+  function closeWizard() {
+    wiz = null;
+    $("calWizard").classList.add("hidden");
+    wizImages(false);
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  }
+
+  function wireCalibrate() {
+    const seg = (id, key, attr) => $(id).addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      $(id).querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+      calOpt[key] = Number(b.dataset[attr]);
+      if (key === "top") renderCalibrate();
+      else updateCalReach();
+    });
+    seg("calRange", "top", "top");
+    seg("calDir", "dir", "dir");
+    seg("calAmount", "amount", "amount");
+    // Level under the pointer on the bars or the ramp (null: not on one)
+    const levelAt = (e) => {
+      const bar = e.target.closest(".cal-bar");
+      if (bar) return Number(bar.dataset.nits);
+      const img = $("calRamp").querySelector("img");
+      if (!img || !$("calRamp").contains(e.target)) return null;
+      const r = img.getBoundingClientRect();
+      if (e.clientY > r.bottom) return null; // the scale labels
+      return C.pqToNits(clamp((e.clientX - r.left) / r.width, 0, 1) * C.nitsToPq(calOpt.top));
+    };
+    for (const id of ["calBars", "calRamp"]) {
+      $(id).addEventListener("click", (e) => { const n = levelAt(e); if (n !== null) calFixAt(n); });
+      $(id).addEventListener("pointermove", (e) => {
+        const n = levelAt(e);
+        if (n === null && id === "calBars") return; // the thin gap between two bars
+        calHover = n;
+        updateCalReach();
+      });
+      $(id).addEventListener("pointerleave", () => { calHover = null; updateCalReach(); });
+    }
+    const useReach = (on) => { calReachUsed = on; updateCalReach(); };
+    $("calReach").addEventListener("input", (e) => { calOpt.reach = Number(e.target.value); useReach(true); });
+    $("calReach").addEventListener("pointerenter", () => useReach(true));
+    $("calReach").addEventListener("pointerleave", () => useReach(false));
+    $("calReach").addEventListener("blur", () => useReach(false));
+    $("btnCalStart").addEventListener("click", startWizard);
+    $("btnCalCheckpoint").addEventListener("click", calRestoreCheckpoint);
+    $("tintLevel").addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      tintLevel = Number(b.dataset.nits);
+      $("tintLevel").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+      updateTintReadout();
+    });
+    $("tintButtons").addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      calChange(() => applyConfigToUI(K.nudgeTint(getConfig(), tintLevel, b.dataset.tint, 0.015)));
+    });
+    $("calWizard").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-cal]");
+      if (b) wizAction(b.dataset.cal, false);
+    });
+    $("calWizard").addEventListener("keydown", (e) => {
+      const map = { ArrowUp: "up", ArrowRight: "up", ArrowDown: "down", ArrowLeft: "down", Enter: "ok", Backspace: "back", Escape: "cancel" };
+      const what = map[e.key];
+      if (!what || !wiz) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (what === "cancel" || wizMeasuring()) wizAction(what, e.shiftKey);
+    });
+    window.addEventListener("resize", () => { if (wizMeasuring()) wizLayout(); });
+  }
+
   function populateDisplays(selectedId) {
     const sel = $("displaySelect");
     sel.innerHTML = "";
@@ -1429,6 +1918,7 @@
       for (const d of SLIDERS) if (d.id !== "max_nits") setValue(d.id, d.def, "", true);
       for (const [id, def] of Object.entries(SELECTS)) $(id).value = def;
       controlPoints = DEFAULT_POINTS.map((p) => p.slice());
+      channelPoints = { r: [], g: [], b: [] };
       selectedIdx = -1;
       onChange();
       toast("Everything reset to neutral 1:1 (peak luminance kept).");
@@ -1480,9 +1970,14 @@
     });
 
     $("btnResetPoints").addEventListener("click", () => {
-      controlPoints = DEFAULT_POINTS.map((p) => p.slice());
+      if (editingMain()) controlPoints = DEFAULT_POINTS.map((p) => p.slice());
+      else channelPoints[editChannel] = [];
       selectedIdx = -1;
       onChange();
+    });
+    $("curveChannel").addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (b) setEditChannel(b.dataset.ch);
     });
 
     $("viewTabs").addEventListener("click", (e) => {
@@ -1494,6 +1989,8 @@
       document.querySelectorAll(".curve-only").forEach((el) => el.classList.toggle("hidden", !isCurve));
       $("cieWrap").classList.toggle("hidden", currentView !== "cie");
       $("patternsWrap").classList.toggle("hidden", currentView !== "patterns");
+      $("calibrateWrap").classList.toggle("hidden", currentView !== "calibrate");
+      if (currentView === "calibrate") refreshPatternTarget().then(renderCalibrate);
       $("profilesWrap").classList.toggle("hidden", currentView !== "profiles");
       if (currentView === "profiles") refreshProfiles();
       if (currentView === "patterns") refreshPatternTarget().then((changed) => changed && renderPatterns());
@@ -1526,6 +2023,8 @@
       if (currentView === "profiles") refreshProfiles();
       if (currentView === "patterns") refreshPatternTarget().then((changed) => changed && renderPatterns());
       lastFailedKey = null;
+      activeFile = undefined; // not known for this display yet
+      refreshActive();
       scheduleSave();
       updateApplyState();
     });
@@ -1573,8 +2072,7 @@
         });
         const data = await res.json();
         if (data.ok) {
-          lastAppliedKey = key; // it is the active profile now; auto-apply has nothing to do
-          lastFailedKey = null;
+          setApplied(key, data.profile_name); // it is the active profile now; auto-apply has nothing to do
           scheduleSave();
           toast(data.message);
         } else toast(data.error || "Install failed.", true, data.needs_admin ? 9000 : 3500);
@@ -1615,7 +2113,7 @@
       });
       const data = await res.json();
       if (data.ok) {
-        lastAppliedKey = null;
+        lastAppliedKey = appliedFile = null;
         if ($("autoApply").checked) {
           $("autoApply").checked = false; // otherwise it would immediately re-apply
           restartAutoTimer();
@@ -1807,9 +2305,8 @@
     });
     const data = await res.json();
     toast(data.message || data.error, !data.ok);
-    if (data.ok && kind !== "delete" && p.file.startsWith("HDRForge_Live_")) lastAppliedKey = null;
+    refreshActive(); // choosing another profile here pauses auto-apply, like in Windows settings
     refreshProfiles();
-    updateApplyState();
   }
 
   function loadImported(data, source) {
@@ -1859,6 +2356,7 @@
     buildSliders();
     applyFilter();
     wireEvents();
+    wireCalibrate();
     initTestPatterns();
 
     const data = await (await fetch("/api/init")).json();
@@ -1882,6 +2380,12 @@
       if (s.auto_apply.interval_s) $("autoApplyInterval").value = s.auto_apply.interval_s;
     }
     lastAppliedKey = s.last_applied || null;
+    appliedFile = s.applied_file || null;
+    if (lastAppliedKey && s.display && data.selected_display) {
+      // The same display gets a new id after a reboot
+      const last = JSON.parse(lastAppliedKey);
+      if (last.d === s.display.id) lastAppliedKey = JSON.stringify({ ...last, d: data.selected_display });
+    }
 
     if (s.config) applyConfigToUI(s.config);
     else {
@@ -1895,6 +2399,8 @@
     initialized = true;
     updatePresetUI();
     resetHistory();
+    await refreshActive();
+    setInterval(refreshActive, 2000);
     restartAutoTimer();
     resizeCurveCanvas();
   }

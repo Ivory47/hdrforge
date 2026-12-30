@@ -1,4 +1,5 @@
-# Push a tag like v0.1.0 to build HDRForge.exe and attach it to a GitHub Release.
+# Push an annotated tag like v0.1.0 to build HDRForge.exe and attach it to a GitHub Release.
+# The tag message becomes the release notes.
 # (The exe in the top folder of the repository is built and committed locally with src\build.ps1.)
 name: Release
 
@@ -31,4 +32,10 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" HDRForge.exe --title "HDRForge ${{ github.ref_name }}" --generate-notes
+          TAG: ${{ github.ref_name }}
+        run: |
+          # actions/checkout turns an annotated tag into a plain one; get the real tag and its message
+          git fetch --force origin "refs/tags/${env:TAG}:refs/tags/${env:TAG}"
+          if ($LASTEXITCODE) { exit 1 }
+          git for-each-ref "refs/tags/$env:TAG" --format="%(contents)" | Set-Content notes.md -Encoding utf8
+          gh release create $env:TAG HDRForge.exe --title "HDRForge $env:TAG" --notes-file notes.md --verify-tag

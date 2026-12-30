@@ -23,8 +23,12 @@ from mhc2_icc import (
     ProfileConfig,
     build_icc_profile,
     build_monotone_spline,
+    build_offset_spline,
     compute_xyz_matrix,
+    decode_settings_tag,
+    encode_settings_tag,
     daylight_locus_xy,
+    evaluate_channel_curves,
     evaluate_pq_curve,
     evaluate_sliders_only,
     generate_luts,
@@ -295,12 +299,13 @@ def test_live_apply_always_uses_new_profile():
         (color_dir / "HDRStudio_Live_A.icm").write_bytes(b"old 420-nit profile")
         (color_dir / "Unrelated.icm").write_bytes(b"keep me")
         fake = _FakeMscms(color_dir)
+        kw = dict(mscms=fake, color_dir=color_dir, query=fake.default, user_scope=lambda luid, src: 1)
         fake.associated.add("HDRStudio_Live_A.icm")
 
         names = []
         for peak in (460.0, 1000.0, 1000.0):
             icc = build_icc_profile(ProfileConfig(max_nits=peak))
-            res = win_display.apply_hdr_profile(icc, "0:1:0", staging, mscms=fake, color_dir=color_dir)
+            res = win_display.apply_hdr_profile(icc, "0:1:0", staging, **kw)
             assert res["ok"], res
             assert Path(res["installed_path"]).read_bytes() == icc, "Windows would use stale bytes"
             assert fake.associated == {res["profile_name"]}, fake.associated
@@ -323,25 +328,52 @@ def test_install_named_profile_replaces_same_name():
         color_dir, staging = Path(tmp, "color"), Path(tmp, "staging")
         color_dir.mkdir()
         fake = _FakeMscms(color_dir)
+        kw = dict(mscms=fake, color_dir=color_dir, query=fake.default, user_scope=lambda luid, src: 1)
         # A live profile is active before the named install
         live = win_display.apply_hdr_profile(build_icc_profile(ProfileConfig()), "0:1:0", staging,
-                                             mscms=fake, color_dir=color_dir)
+                                             **kw)
         assert live["ok"]
         first = build_icc_profile(ProfileConfig(name="My HDR", max_nits=460))
-        res = win_display.apply_hdr_profile(first, "0:1:0", staging, mscms=fake, color_dir=color_dir,
+        res = win_display.apply_hdr_profile(first, "0:1:0", staging, **kw,
                                             profile_name="My HDR.icm")
         assert res["ok"] and res["profile_name"] == "My HDR.icm" and not res["replaced"]
         assert fake.associated == {"My HDR.icm"} and not list(color_dir.glob("HDR*_Live_*"))
         # Same name, new settings: Windows would keep the old file, so it must be replaced
         second = build_icc_profile(ProfileConfig(name="My HDR", max_nits=1000))
-        res = win_display.apply_hdr_profile(second, "0:1:0", staging, mscms=fake, color_dir=color_dir,
+        res = win_display.apply_hdr_profile(second, "0:1:0", staging, **kw,
                                             profile_name="My HDR.icm")
         assert res["ok"] and res["replaced"], res
         assert (color_dir / "My HDR.icm").read_bytes() == second
         assert fake.associated == {"My HDR.icm"}
         for bad in ("HDRForge_Live_1.icm", "HDRStudio_Live_1.icm", "..\\evil.icm", "noext"):
-            assert not win_display.apply_hdr_profile(second, "0:1:0", staging, mscms=fake, color_dir=color_dir,
+            assert not win_display.apply_hdr_profile(second, "0:1:0", staging, **kw,
                                                      profile_name=bad)["ok"], bad
+
+
+def test_apply_uses_the_list_windows_uses():
+    # Found on a real system: the monitor got a new driver key that uses the system-wide list, so
+    # profiles added to the per-user list were reported as applied but never used.
+    with tempfile.TemporaryDirectory() as tmp:
+        color_dir, staging = Path(tmp, "color"), Path(tmp, "staging")
+        color_dir.mkdir()
+        (color_dir / "Vendor.icm").write_bytes(b"vendor")
+        for scope, scope_name in ((0, "system_wide"), (1, "current_user")):
+            (color_dir / "HDRForge_Live_1_old.icm").write_bytes(b"old live profile")
+            fake = _FakeMscms(color_dir)
+            fake.lists = {0: ["Vendor.icm"], 1: ["HDRForge_Live_1_old.icm"]}
+            kw = dict(mscms=fake, color_dir=color_dir, query=fake.default, user_scope=lambda luid, src, s=scope: s)
+            for name in (None, "Mine.icm", None, "Mine.icm"):
+                icc = build_icc_profile(ProfileConfig())
+                res = win_display.apply_hdr_profile(icc, "0:1:0", staging, profile_name=name, **kw)
+                assert res["ok"] and res["scope"] == scope_name, res
+                assert fake.default(scope) == res["profile_name"], (scope, fake.lists)
+                assert res["profile_name"] not in fake.lists[1 - scope], fake.lists
+            assert "HDRForge_Live_1_old.icm" not in fake.lists[1], "old live profile left in the other list"
+
+        # Windows accepts every call but keeps using something else: that is a failure, not "applied"
+        kw["query"] = lambda sc, luid, src: "Vendor.icm"
+        res = win_display.apply_hdr_profile(build_icc_profile(ProfileConfig()), "0:1:0", staging, **kw)
+        assert not res["ok"] and "Vendor.icm" in res["error"], res
 
 
 def test_preset_save_keeps_history_and_undo_restores():
@@ -382,6 +414,8 @@ _PARITY_CONFIGS = [
     {**BUILTIN_PRESETS["Windows Desktop SDR-in-HDR (Gamma 2.2)"], "shadow_gamma": 0.8},
     {**BUILTIN_PRESETS["Neutral / Identity (Reset)"], "black_floor_nits": 0.02, "midtone_boost": -0.3,
      "control_points": [[0, 0], [0.2, 0.26], [0.4, 0.38], [0.41, 0.5], [0.7, 0.6], [1, 0.97]]},
+    {**BUILTIN_PRESETS["Peak 1000 - Shadow Fix + Vivid"],
+     "channel_points": {"r": [[0.05, -0.01], [0.2, 0.02], [0.45, 0.0]], "g": [[0.1, 0.008]], "b": []}},
 ]
 
 
@@ -395,8 +429,9 @@ def test_js_curve_matches_python():
         "const C = require(process.argv[1]);"
         "const {cfgs, xs} = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
         "process.stdout.write(JSON.stringify(cfgs.map(c => {"
-        "  const f = C.makeCurve(c);"
-        "  return {curve: xs.map(f), sliders: xs.map(x => C.evaluateSliders(x, c))};"
+        "  const f = C.makeCurve(c), ch = C.makeChannelCurves(c);"
+        "  return {curve: xs.map(f), sliders: xs.map(x => C.evaluateSliders(x, c)),"
+        "          rgb: xs.map(x => [ch.r(x), ch.g(x), ch.b(x)])};"
         "})));"
     )
     curve_js = str(Path(__file__).resolve().parent / "static" / "curve.js")
@@ -407,9 +442,214 @@ def test_js_curve_matches_python():
     results = json.loads(out.stdout)
     for cfg, res in zip(cfgs, results):
         spline = build_monotone_spline(cfg.control_points)
-        for x, js_curve, js_sliders in zip(xs, res["curve"], res["sliders"]):
+        offsets = [build_offset_spline(cfg.channel_points[ch]) for ch in ("r", "g", "b")]
+        for x, js_curve, js_sliders, js_rgb in zip(xs, res["curve"], res["sliders"], res["rgb"]):
             assert abs(js_curve - evaluate_pq_curve(x, cfg, spline)) < 1e-9, f"curve differs at {x}"
             assert abs(js_sliders - evaluate_sliders_only(x, cfg)) < 1e-9, f"sliders differ at {x}"
+            py_rgb = evaluate_channel_curves(x, cfg, spline, offsets)
+            assert all(abs(a - b) < 1e-9 for a, b in zip(js_rgb, py_rgb)), f"R/G/B curves differ at {x}"
+
+
+def test_channel_curves_keep_their_offset_from_the_brightness_curve():
+    """R/G/B points are offsets from the brightness curve: they follow it, and an offset clipped at 0
+    while the brightness curve is pulled down comes back unchanged when it is raised again."""
+    x = nits_to_pq(2.0)
+    cfg = ProfileConfig.from_dict({"channel_points": {"r": [[x, -0.05]]}})
+    r, g, b = generate_luts(cfg)
+    i = round(x * (cfg.lut_size - 1))
+    xi = i / (cfg.lut_size - 1)
+    assert abs(g[i] - xi) < 1e-9 and abs(b[i] - xi) < 1e-9, "other channels untouched"
+    assert abs((g[i] - r[i]) - build_offset_spline([[x, 0.05]])(xi)) < 1e-9, "red sits 0.05 PQ below"
+    # Pull the brightness curve to 0 there: red clips at 0 ...
+    down = ProfileConfig.from_dict({**cfg.__dict__, "control_points": [[0, 0], [x, 0.0], [0.6, 0.6], [1, 1]]})
+    rd, gd, _ = generate_luts(down)
+    assert gd[i] < 1e-6 and rd[i] == 0.0
+    # ... and raising it again brings red back 0.05 below, because the offset itself never changed
+    assert down.channel_points == cfg.channel_points
+    up = ProfileConfig.from_dict({**down.__dict__, "control_points": [[0, 0], [x, x + 0.03], [0.6, 0.6], [1, 1]]})
+    ru, gu, _ = generate_luts(up)
+    assert abs((gu[i] - ru[i]) - (g[i] - r[i])) < 1e-9
+    # Black stays black and peak passes 1:1 in every channel
+    for lut in generate_luts(ProfileConfig.from_dict({"channel_points": {"r": [[0.01, 0.2]], "b": [[0.99, -0.3]]}})):
+        assert lut[0] == 0.0 and lut[-1] == 1.0
+    # Bad input is dropped, not fatal (invariant 4)
+    bad = ProfileConfig.from_dict({"channel_points": {"r": [[0.5, None], ["x", 1], [0, 0.1], [1.5, 0.1], [0.3, 0.2]],
+                                                      "g": "nope"}})
+    assert bad.channel_points == {"r": [[0.3, 0.2]], "g": [], "b": []}
+    # Saved in the profile's settings tag and read back exactly
+    assert ProfileConfig.from_dict(decode_settings_tag(encode_settings_tag(cfg))).channel_points == cfg.channel_points
+
+
+_CALIBRATE_SIM = r"""
+const C = require(process.argv[1] + '/curve.js');
+const K = require(process.argv[1] + '/calibrate.js');
+const base = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+// Simulated panel with lifted near-blacks: right at 100 nits, too bright below (0.1 nits -> ~0.28)
+const panel = (pq) => { const n = C.pqToNits(pq); return n <= 0 ? 0 : 100 * Math.pow(n / 100, 0.85); };
+const shown = (cfg) => { const f = C.makeCurve(cfg); return (nits) => panel(f(C.nitsToPq(nits))); };
+// The wizard with a perfect observer: halve the reference each step, find the matching input
+function wizard(cfg, steps) {
+  const emit = shown(cfg), matches = [];
+  let actual = 100;
+  for (let i = 0; i < steps; i++) {
+    const want = actual * 0.5;
+    let lo = 0, hi = 100;
+    for (let k = 0; k < 200; k++) { const mid = (lo + hi) / 2; (emit(mid) < want ? (lo = mid) : (hi = mid)); }
+    matches.push({ input: (lo + hi) / 2, actual: want });
+    actual = want;
+  }
+  return matches;
+}
+const levels = [];
+for (let i = 1; i <= 2000; i++) levels.push(i / 2000);
+const out = {};
+for (const [name, cfg] of Object.entries(base)) {
+  const m1 = wizard(cfg, 10);
+  const solved = K.solveMatches(cfg, m1, 100);
+  const emit = shown(solved), oldF = C.makeCurve(cfg), newF = C.makeCurve(solved);
+  out[name] = {
+    errors: m1.map((m) => emit(m.actual) / m.actual - 1),
+    above: [150, 400, 1000, 4000].map((n) => newF(C.nitsToPq(n)) - oldF(C.nitsToPq(n))),
+    second: wizard(solved, 10).map((m) => m.input / m.actual - 1),
+    monotone: levels.every((x, i) => i === 0 || newF(x) >= newF(levels[i - 1])),
+    points: solved.control_points.length,
+  };
+  // Stopped after 4 steps (down to 6.25 nits): below that the last correction carries on to black
+  const early = K.solveMatches(cfg, m1.slice(0, 4), 100), earlyEmit = shown(early);
+  out[name].early = [3, 1, 0.3, 0.05].map((n) => earlyEmit(n) / n - 1);
+  out[name].raw = [3, 1, 0.3, 0.05].map((n) => shown(cfg)(n) / n - 1);
+  // Level adjuster: 0.5 nits, reach 0.03 PQ (about 0.24 to 0.9 nits)
+  const nitsOf = (c) => { const f = C.makeCurve(c); return (n) => C.pqToNits(f(C.nitsToPq(n))); };
+  const before = nitsOf(cfg);
+  const opt = { amount: 0.15, reach: 0.03 };
+  const at = [0.5, 0.35, 0.7, 0.02, 0.1, 0.2, 1.1, 5, 100, 1000];
+  const ratios = (c) => at.map((n) => nitsOf(c)(n) / before(n));
+  let many = cfg;
+  for (const n of [0.5, 0.3, 1, 0.5, 2, 0.05, 0.5, 0.2]) {
+    for (const dir of [-1, -1, 1]) many = K.adjustLevel(many, n, { amount: 0.3, dir, reach: 0.02 });
+  }
+  const manyF = C.makeCurve(many);
+  // A narrow fix must survive a later wide one (both at 0.5 nits: the gains multiply)
+  const narrow = K.adjustLevel(cfg, 0.5, opt), wide = K.adjustLevel(narrow, 0.5, { amount: 0.08, reach: 0.12 });
+  // Clicking one spot over and over always works: neighbours are pushed along, never merged or swapped,
+  // and the levels on the other side stay as they were
+  const push = (dir) => {
+    let c = cfg, worst = 0;
+    for (let i = 0; i < 12; i++) {
+      const was = nitsOf(c)(0.5);
+      c = K.adjustLevel(c, 0.5, { amount: 0.15, dir, reach: 0.02 });
+      worst = Math.max(worst, Math.abs(nitsOf(c)(0.5) / was / (dir < 0 ? 0.85 : 1 / 0.85) - 1));
+    }
+    const f = C.makeCurve(c), o = C.makeCurve(cfg);
+    const xs = levels.filter((x) => x <= C.nitsToPq(50)), rel = [];
+    for (let i = 1; i < xs.length; i++) {
+      const slope = (g) => (g(xs[i]) - g(xs[i - 1])) / (xs[i] - xs[i - 1]);
+      rel.push(slope(f) / Math.min(0.3, slope(o)));
+    }
+    return { worst, minRel: Math.min(...rel), points: c.control_points.length,
+      other: nitsOf(c)(dir < 0 ? 1.2 : 0.2) / before(dir < 0 ? 1.2 : 0.2),
+      black: f(0), top: f(C.nitsToPq(1000)) - o(C.nitsToPq(1000)) };
+  };
+  out[name].level = {
+    dark: ratios(K.adjustLevel(cfg, 0.5, { ...opt, dir: -1 })),
+    lift: ratios(K.adjustLevel(cfg, 0.5, { ...opt, dir: 1 })),
+    wide: nitsOf(wide)(0.5) / before(0.5),
+    manyPoints: many.control_points.length,
+    manyMonotone: levels.every((x, i) => i === 0 || manyF(x) >= manyF(levels[i - 1])),
+    manyAbove: [20, 100, 1000].map((n) => manyF(C.nitsToPq(n)) - C.makeCurve(cfg)(C.nitsToPq(n))),
+    up: push(1), down: push(-1),
+  };
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def test_near_black_calibration_math():
+    """calibrate.js: the dither wizard's answers make each measured level come out right on a
+    simulated lifted-black panel, and the level adjuster changes only levels within its reach."""
+    node = shutil.which("node")
+    if not node:
+        print("    (skipped: node not installed)")
+        return
+    def as_js(c):
+        cfg = ProfileConfig.from_dict(c)
+        return {**cfg.__dict__, "control_points": [list(p) for p in cfg.control_points]}
+    cfgs = {"neutral": as_js({}),
+            "rolloff": as_js({"shadow_gamma": 1.4, "shadow_knee_nits": 60, "midtone_boost": 0.3})}
+    static = str(Path(__file__).resolve().parent / "static")
+    res = json.loads(subprocess.run([node, "-e", _CALIBRATE_SIM, static], input=json.dumps(cfgs),
+                                    capture_output=True, text=True, check=True).stdout)
+    for name, r in res.items():
+        assert max(abs(e) for e in r["errors"]) < 0.01, (name, r["errors"])
+        assert max(abs(e) for e in r["second"]) < 0.02, (name, "a second run should find it accurate", r["second"])
+        # The spline segment right above the changed range bends a little (150 nits: < 0.5 %); highlights exact
+        assert abs(r["above"][0]) < 0.002 and max(abs(d) for d in r["above"][1:]) < 1e-9, (name, r["above"])
+        assert r["monotone"] and r["points"] < 40, name
+        j = r["level"]
+        for ratios, peak in ((j["dark"], 0.85), (j["lift"], 1 / 0.85)):
+            assert abs(ratios[0] - peak) < 0.01, (name, "full change at the clicked level", ratios)
+            for near in ratios[1:3]:
+                assert 0.2 < (near - 1) / (peak - 1) < 0.9, (name, "less to both sides", ratios)
+            assert all(abs(v - 1) < 0.002 for v in ratios[3:]), (name, "unchanged beyond the reach", ratios)
+        assert abs(j["wide"] - 0.85 * 0.92) < 0.01, (name, j["wide"])
+        assert j["manyMonotone"] and j["manyPoints"] < 60, (name, j["manyPoints"])
+        assert max(abs(d) for d in j["manyAbove"]) < 1e-3, (name, j["manyAbove"])
+        for way in ("up", "down"):
+            u = j[way]
+            assert u["worst"] < 0.02, (name, way, "every click does its full amount", u)
+            assert u["minRel"] > 0.1, (name, way, "levels stay distinct", u)
+            assert abs(u["other"] - 1) < 0.01, (name, way, "the side it moves away from is unchanged", u)
+            assert u["black"] == 0 and abs(u["top"]) < 1e-6 and u["points"] < 60, (name, way, u)
+    # Stopped early: below the darkest match the panel's own error is carried on, whatever the old
+    # curve did there. The simulated panel's error keeps growing toward black, so that only partly
+    # corrects it, but clearly better than leaving the panel uncorrected.
+    early, plain = res["rolloff"]["early"], res["neutral"]["early"]
+    assert all(abs(a - b) < 0.002 for a, b in zip(early, plain)), (early, plain)
+    assert all(abs(e) < 0.6 * raw for e, raw in zip(plain, res["neutral"]["raw"])), (plain, res["neutral"]["raw"])
+
+
+_TINT_SIM = r"""
+const C = require(process.argv[1] + '/curve.js');
+const K = require(process.argv[1] + '/calibrate.js');
+const cfg = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const Y = (t) => 0.2627 * t.r + 0.678 * t.g + 0.0593 * t.b;
+let c = cfg;
+for (let i = 0; i < 3; i++) c = K.nudgeTint(c, 0.1, 'warmer');
+const warm = K.tintAt(c, 0.1);
+c = K.nudgeTint(c, 0.5, 'magenta');
+const mag = K.tintAt(c, 0.5), warmAfter = K.tintAt(c, 0.1);
+const far = [10, 100, 1000].map((n) => K.tintAt(c, n));
+const pointsTinted = JSON.parse(JSON.stringify(c.channel_points));
+const ch = C.makeChannelCurves(c);
+let back = K.nudgeTint(c, 0.1, 'neutral');
+back = K.nudgeTint(back, 0.5, 'neutral');
+process.stdout.write(JSON.stringify({ warm, mag, warmAfter, far, Ywarm: Y(warm), Ymag: Y(mag),
+  black: [ch.r(0), ch.g(0), ch.b(0)], peak: [ch.r(1), ch.g(1), ch.b(1)],
+  pointsTinted, pointsBack: back.channel_points }));
+"""
+
+
+def test_near_black_tint_tool():
+    """nudgeTint: shifts the channel balance at one dark level, keeps its luminance, leaves
+    brighter levels neutral, and "neutral" removes its points again."""
+    node = shutil.which("node")
+    if not node:
+        print("    (skipped: node not installed)")
+        return
+    cfg = ProfileConfig.from_dict({})
+    js = {**cfg.__dict__, "control_points": [list(p) for p in cfg.control_points]}
+    static = str(Path(__file__).resolve().parent / "static")
+    r = json.loads(subprocess.run([node, "-e", _TINT_SIM, static], input=json.dumps(js),
+                                  capture_output=True, text=True, check=True).stdout)
+    assert r["warm"]["r"] > 1.04 and r["warm"]["b"] < 0.95, r["warm"]
+    assert r["mag"]["g"] < 0.99 and r["mag"]["r"] > 1.0, r["mag"]
+    assert abs(r["Ywarm"] - 1) < 0.01 and abs(r["Ymag"] - 1) < 0.01, "luminance kept"
+    assert abs(r["warmAfter"]["r"] - r["warm"]["r"]) < 0.01, "tinting another level keeps this one"
+    for t in r["far"]:
+        assert all(abs(t[k] - 1) < 1e-9 for k in "rgb"), ("fades to neutral by 16x the highest tinted level", t)
+    assert r["black"] == [0, 0, 0] and r["peak"] == [1, 1, 1]
+    assert all(len(v) <= 3 for v in r["pointsTinted"].values()), r["pointsTinted"]
+    assert r["pointsBack"] == {"r": [], "g": [], "b": []}, r["pointsBack"]
 
 
 def test_hdr_patterns_are_absolute_pq():
@@ -423,6 +663,21 @@ def test_hdr_patterns_are_absolute_pq():
     assert abs(pq_to_nits(px[0][-1][0] / 65535) - 10) < 0.02 and px[0][-1][1] == 0
     reds = [p[0] for p in px[0]]
     assert all(b >= a for a, b in zip(reds, reds[1:]))
+
+
+def test_dither_pattern_lights_exactly_the_duty_fraction():
+    """The calibration reference: lit pixels at the requested nits, the rest PQ code 0 (true black)."""
+    for duty, block in ((0.5, 2), (0.25, 2), (0.5, 1), (0.25, 3)):
+        w, h, cicp, px = hdr_png.decode_pq_png(hdr_png.dither(12.5, duty, block, 48, 36))
+        assert (w, h) == (48, 36) and cicp == bytes((9, 16, 0, 1))
+        flat = [c for row in px for c in row]
+        lit = [c for c in flat if c != (0, 0, 0)]
+        assert len(lit) / len(flat) == duty, (duty, block, len(lit) / len(flat))
+        assert all(c[0] == c[1] == c[2] for c in lit)
+        assert abs(pq_to_nits(lit[0][0] / 65535) - 12.5) < 0.02
+        assert px[0][:block] == [lit[0]] * block and px[0][block] == (0, 0, 0), "blocks of block x block pixels"
+    _, _, _, px = hdr_png.decode_pq_png(hdr_png.dither(100, 0.5, 2, 8, 8, sdr_white=203 / 2))
+    assert abs(pq_to_nits(px[0][0][0] / 65535) - 200) < 0.2, "pre-scaled for the browser like the other patterns"
 
 
 def test_hdr_patterns_correct_for_browser_sdr_white():
@@ -737,6 +992,17 @@ def test_http_server():
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/init") as r:
             init_data = json.loads(r.read())
             assert "presets" in init_data and "color_spaces" in init_data
+        # What Windows uses now (the page pauses auto-apply when it isn't HDRForge's profile)
+        real_active = app.win_display.active_hdr_profile
+        try:
+            for name in ("Other.icm", None):
+                app.win_display.active_hdr_profile = lambda display_id, n=name: {"active": n if display_id == "0:1:2" else "?"}
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/active?display=0:1:2") as r:
+                    assert json.loads(r.read()) == {"ok": True, "active": name}
+        finally:
+            app.win_display.active_hdr_profile = real_active
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/active?display=junk") as r:
+            assert json.loads(r.read())["ok"] is False, "unknown must not look like 'no profile'"
         real_presets, app.PRESETS_DIR = app.PRESETS_DIR, Path(tmp.name, "presets")
         app.PRESETS_DIR.mkdir()
         try:

@@ -817,3 +817,57 @@ body.patterns-only .visual-col { border-right: 0; }
 .history-btns { display: flex; gap: 2px; }
 .history-btns .btn { padding: 4px 8px; font-size: 15px; line-height: 1; color: var(--text); }
 .history-btns .btn:disabled { color: var(--muted); }
+
+/* ---------------------------------------------------------------------------
+   Calibrate tab: brightness level bars + full-screen measurement wizard
+   --------------------------------------------------------------------------- */
+#calibrateWrap, .cal-wizard { user-select: none; -webkit-user-select: none; }
+/* The button and the status always keep their space, so nothing moves when they change */
+#calibrateWrap .pattern-controls { gap: 8px; line-height: 18px; }
+.cal-apply-state { flex: none; width: 84px; text-align: right; height: 18px; font-size: 12px; font-weight: 500; color: var(--muted); white-space: nowrap; }
+.cal-apply-state.ok { color: var(--good); }
+.cal-apply-state.err { color: var(--danger); }
+.cal-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 10px; }
+.cal-bars { display: grid; column-gap: 3px; }
+.cal-bar { cursor: pointer; }
+.cal-bar img.hdr { aspect-ratio: 2 / 3; height: auto; pointer-events: none; }
+.cal-bar span { display: block; text-align: center; font-size: 10.5px; color: #8c8c8c; font-family: var(--mono); margin-top: 3px; }
+.cal-bar::after { content: ""; display: block; height: 3px; margin-top: 3px; background: #8c8c8c; opacity: 0; transition: opacity 0.12s; }
+.show-reach .cal-bar::after { opacity: var(--w, 0); }
+.cal-hill, #calReachText { opacity: 0; transition: opacity 0.12s; }
+.show-reach .cal-hill, .show-reach #calReachText { opacity: 1; transition-duration: 0.08s; }
+#calReachText { min-height: 18px; line-height: 18px; }
+.cal-reach { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+.cal-reach input { width: 160px; }
+/* Dim grays: bright UI next to the patches would hide near-black differences */
+.cal-hill { display: block; width: 100%; height: 30px; margin-top: 8px; overflow: hidden; }
+.cal-hill polygon { fill: #4a4a4a; }
+.cal-hill line { stroke: #8c8c8c; vector-effect: non-scaling-stroke; }
+.cal-ramp { position: relative; cursor: crosshair; }
+.cal-ramp img.hdr { pointer-events: none; }
+.cal-stage-box .pattern-block + .pattern-block { border-top: 1px solid var(--border); padding-top: 16px; }
+
+.cal-wizard { position: fixed; inset: 0; z-index: 100; background: #000; outline: none; }
+.cal-wizard img { position: absolute; image-rendering: pixelated; dynamic-range-limit: no-limit; }
+.cal-hud, .cal-result {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: 28px;
+  max-width: 720px; width: calc(100% - 32px); text-align: center; color: #6e6e6e; font-size: 12.5px;
+}
+.cal-step { color: #8a8a8a; font-family: var(--mono); margin-bottom: 4px; }
+.cal-hint { margin-bottom: 10px; }
+.cal-buttons { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
+.cal-wizard .btn { opacity: 0.75; }
+.cal-wizard .btn:hover { opacity: 1; }
+.cal-result { top: 50%; bottom: auto; transform: translate(-50%, -50%); color: var(--text-dim); background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; max-width: 460px; text-align: left; }
+.cal-table { width: 100%; border-collapse: collapse; margin: 8px 0; font-family: var(--mono); font-size: 12px; }
+.cal-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 3px 6px; border-bottom: 1px solid var(--border); }
+.cal-table td { padding: 3px 6px; }
+.cal-result .cal-buttons { justify-content: flex-start; margin-top: 10px; }
+.segmented.seg-xs button { padding: 3px 8px; font-size: 11.5px; }
+.cal-checkpoint { flex: none; margin-left: auto; line-height: 18px; white-space: nowrap; }
+.cal-checkpoint.unavailable { visibility: hidden; }
+.tint-patches { display: grid; grid-template-columns: repeat(8, 1fr) 0.6fr 1fr; column-gap: 3px; align-items: end; }
+.tint-patches img.hdr { aspect-ratio: 1 / 1; height: auto; }
+.tint-patches span { display: block; text-align: center; font-size: 10.5px; color: #8c8c8c; font-family: var(--mono); margin-top: 3px; }
+.cal-readout { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-top: 6px; }

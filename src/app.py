@@ -205,7 +205,7 @@ def save_settings(update: dict, path: Path = None) -> dict:
         return data
 
 
-SETTINGS_KEYS = ("display", "config", "preset", "auto_apply", "last_applied")
+SETTINGS_KEYS = ("display", "config", "preset", "auto_apply", "last_applied", "applied_file")
 
 
 def match_display(displays: list, saved) -> str:
@@ -500,6 +500,22 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if path == "/api/hdr/dither.png":
+            # Physical brightness reference for the near-black calibration: lit/black pixel pattern
+            q = parse_qs(parsed.query)
+            nits, duty, block, w, h = hdr_png.parse_floats(
+                [q.get(k, [d])[0] for k, d in (("nits", "0"), ("duty", "0.5"), ("block", "2"), ("w", "480"), ("h", "480"))],
+                5, 0.0)
+            body = hdr_png.dither(max(0.0, min(10000.0, nits)), duty, int(block or 2), int(w or 480), int(h or 480),
+                                  sdr_white=q.get("sdr", [None])[0])
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=3600")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path == "/api/hdr/caps":
             self._send_json({"video": bool(hdr_video.find_ffmpeg())})
             return
@@ -552,6 +568,16 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
                     profiles.append({"file": name, "name": "", "hdr": True, "missing": True, "peak_nits": None,
                                      "hdrforge": False, "live": name.startswith(win_display.LIVE_PREFIXES)})
             self._send_json({"ok": True, "active": active, "listed": listed, "profiles": profiles})
+            return
+
+        if path == "/api/active":
+            # Polled by the page, so "Applied" and auto-apply follow what Windows really uses
+            try:
+                active = win_display.active_hdr_profile(parse_qs(parsed.query).get("display", [""])[0])
+            except (ValueError, OSError) as exc:
+                self._send_json({"ok": False, "error": str(exc)})
+                return
+            self._send_json({"ok": True, "active": active["active"]})
             return
 
         if path == "/api/displays":
@@ -642,7 +668,7 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
             cfg = ProfileConfig.from_dict(data.get("config", data))
             # Shown in Windows as "HDRForge Live - <name>"; the file is HDRForge_Live_<ms>_<hash>.icm
             icc_bytes = build_icc_profile(cfg, description=live_description(cfg.name))
-            result = apply_hdr_profile(icc_bytes, display_id, PROFILES_DIR, as_advanced_color=True)
+            result = apply_hdr_profile(icc_bytes, display_id, PROFILES_DIR)
             self._send_json(result)
             return
 
@@ -688,7 +714,7 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
                                 HTTPStatus.BAD_REQUEST)
                 return
             icc_bytes = build_icc_profile(cfg)
-            result = apply_hdr_profile(icc_bytes, display_id, PROFILES_DIR, as_advanced_color=True,
+            result = apply_hdr_profile(icc_bytes, display_id, PROFILES_DIR,
                                        profile_name=f"{base}.icm")
             self._send_json(result)
             return
