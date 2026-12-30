@@ -205,7 +205,7 @@ def save_settings(update: dict, path: Path = None) -> dict:
         return data
 
 
-SETTINGS_KEYS = ("display", "config", "preset", "auto_apply", "last_applied")
+SETTINGS_KEYS = ("display", "config", "preset", "auto_apply", "last_applied", "applied_file")
 
 
 def match_display(displays: list, saved) -> str:
@@ -570,6 +570,16 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "active": active, "listed": listed, "profiles": profiles})
             return
 
+        if path == "/api/active":
+            # Polled by the page, so "Applied" and auto-apply follow what Windows really uses
+            try:
+                active = win_display.active_hdr_profile(parse_qs(parsed.query).get("display", [""])[0])
+            except (ValueError, OSError) as exc:
+                self._send_json({"ok": False, "error": str(exc)})
+                return
+            self._send_json({"ok": True, "active": active["active"]})
+            return
+
         if path == "/api/displays":
             displays = list_displays()
             q = parse_qs(parsed.query)
@@ -658,7 +668,7 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
             cfg = ProfileConfig.from_dict(data.get("config", data))
             # Shown in Windows as "HDRForge Live - <name>"; the file is HDRForge_Live_<ms>_<hash>.icm
             icc_bytes = build_icc_profile(cfg, description=live_description(cfg.name))
-            result = apply_hdr_profile(icc_bytes, display_id, PROFILES_DIR, as_advanced_color=True)
+            result = apply_hdr_profile(icc_bytes, display_id, PROFILES_DIR)
             self._send_json(result)
             return
 
@@ -704,7 +714,7 @@ class HDRForgeHandler(BaseHTTPRequestHandler):
                                 HTTPStatus.BAD_REQUEST)
                 return
             icc_bytes = build_icc_profile(cfg)
-            result = apply_hdr_profile(icc_bytes, display_id, PROFILES_DIR, as_advanced_color=True,
+            result = apply_hdr_profile(icc_bytes, display_id, PROFILES_DIR,
                                        profile_name=f"{base}.icm")
             self._send_json(result)
             return

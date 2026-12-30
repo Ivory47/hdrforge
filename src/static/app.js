@@ -68,6 +68,8 @@
 
   let lastAppliedKey = null;
   let lastFailedKey = null;
+  let appliedFile = null; // file name of the profile HDRForge applied last
+  let activeFile; // what Windows uses for the selected display now: a name, null = none, undefined = unknown
   let applying = false;
   let autoTimer = null;
 
@@ -286,26 +288,28 @@
   const HISTORY_MAX = 200;
   const HISTORY_IDLE_MS = 350;
   const undoStack = [], redoStack = [];
-  let histCurrent = null;   // JSON of the last committed state
+  // Entries are { json, calBase }. calBase: set when a Calibrate change made this state, the settings
+  // (JSON) from before that run of Calibrate changes; any other edit ends the run (null).
+  let histCurrent = null;   // the last committed state
   let histTimer = null;
   let restoringHistory = false;
 
   function resetHistory() {
     undoStack.length = 0;
     redoStack.length = 0;
-    histCurrent = JSON.stringify(getConfig());
+    histCurrent = { json: JSON.stringify(getConfig()), calBase: null };
     updateHistoryButtons();
   }
-  function commitHistory() {
+  function commitHistory(calBase = null) {
     clearTimeout(histTimer);
     histTimer = null;
     if (histCurrent === null) return;
     const now = JSON.stringify(getConfig());
-    if (now === histCurrent) return;
+    if (now === histCurrent.json) return updateHistoryButtons();
     undoStack.push(histCurrent);
     if (undoStack.length > HISTORY_MAX) undoStack.shift();
     redoStack.length = 0;
-    histCurrent = now;
+    histCurrent = { json: now, calBase };
     updateHistoryButtons();
   }
   function scheduleHistory() {
@@ -322,13 +326,14 @@
     histCurrent = from.pop();
     restoringHistory = true;
     try {
-      const cfg = JSON.parse(histCurrent);
+      const cfg = JSON.parse(histCurrent.json);
       applyConfigToUI(cfg);
       if (!cfg.name) $("profile_name").value = "";
     } finally {
       restoringHistory = false;
     }
     updateHistoryButtons();
+    updateCalState();
   }
   const undoEdit = () => stepHistory(undoStack, redoStack, "undo");
   const redoEdit = () => stepHistory(redoStack, undoStack, "redo");
@@ -384,6 +389,7 @@
       preset: $("presetSelect").value,
       auto_apply: { enabled: $("autoApply").checked, interval_s: autoInterval() },
       last_applied: lastAppliedKey,
+      applied_file: appliedFile,
     };
   }
   function scheduleSave() {
@@ -417,13 +423,54 @@
     p.className = `pill pill-${kind}`;
   }
 
+  // True while Windows uses another profile than the one HDRForge applied to this display (picked in
+  // Windows settings, the Profiles tab or another app). Auto-apply then stays out of the way until the
+  // HDRForge profile is selected again or the user clicks Apply Live.
+  function steppedDown() {
+    if (!lastAppliedKey || activeFile === undefined) return false;
+    if (JSON.parse(lastAppliedKey).d !== $("displaySelect").value) return false;
+    const now = (activeFile || "").toLowerCase();
+    return !now.startsWith("hdrforge_live_") && now !== (appliedFile || "").toLowerCase();
+  }
+  const steppedDownText = () => `Windows is using ${activeFile || "no HDR profile"}. Click Apply Live to switch back to HDRForge.`;
+
+  let activeRun = 0;
+  async function refreshActive() {
+    const displayId = $("displaySelect").value;
+    if (applying || !displayId) return;
+    const run = ++activeRun;
+    let data = null;
+    try {
+      data = await (await fetch(`/api/active?display=${encodeURIComponent(displayId)}`, { cache: "no-store" })).json();
+    } catch { /* server busy or restarting: keep the last known state */ }
+    if (run !== activeRun || applying || !data || !data.ok || displayId !== $("displaySelect").value) return;
+    if (data.active === activeFile) return;
+    const was = steppedDown();
+    activeFile = data.active;
+    if (steppedDown() && !was) toast(steppedDownText(), false, 7000);
+    updateApplyState();
+    if (currentView === "profiles") refreshProfiles();
+  }
+  function setApplied(key, file) {
+    activeRun++; // drop an answer that was asked for before this apply
+    lastAppliedKey = key;
+    lastFailedKey = null;
+    appliedFile = activeFile = file;
+  }
+
   function updateApplyState() {
     updateCalState();
     if (applying) return setPill("Applying…", "busy");
     if (!$("displaySelect").value) return setPill("No display", "idle");
     const key = applyKey();
-    if (key === lastAppliedKey) return setPill("Applied ✓", "ok");
+    $("applyState").title = "";
     if (key === lastFailedKey) return setPill("Apply failed", "err");
+    if (steppedDown()) {
+      setPill("Other profile in use", "pending");
+      $("applyState").title = steppedDownText();
+      return;
+    }
+    if (key === lastAppliedKey) return setPill("Applied ✓", "ok");
     if (lastAppliedKey === null) return setPill("Not applied", "idle");
     setPill($("autoApply").checked ? "Changes → auto-apply" : "Unapplied changes", "pending");
   }
@@ -447,8 +494,7 @@
       });
       const data = await res.json();
       if (data.ok) {
-        lastAppliedKey = key;
-        lastFailedKey = null;
+        setApplied(key, data.profile_name);
         if (!auto) toast(data.message || "Profile applied.");
         scheduleSave();
       } else {
@@ -465,10 +511,15 @@
     }
   }
 
-  function autoTick() {
-    if (!$("autoApply").checked || applying || !$("displaySelect").value) return;
-    const key = applyKey();
-    if (key === lastAppliedKey || key === lastFailedKey) return; // nothing changed
+  async function autoTick() {
+    const nothingToDo = () => {
+      const key = applyKey();
+      return !$("autoApply").checked || applying || !$("displaySelect").value
+        || key === lastAppliedKey || key === lastFailedKey;
+    };
+    if (nothingToDo()) return;
+    await refreshActive(); // the user may have just picked another profile in Windows
+    if (nothingToDo() || steppedDown()) return;
     doApply(true);
   }
 
@@ -1337,7 +1388,7 @@
   // ---------------------------------------------------------------------------
   const K = window.HDRCalibrate;
   const CAL_BARS = 16;
-  const calOpt = { top: 5, dir: -1, amount: 0.15 };
+  const calOpt = { top: 5, dir: -1, amount: 0.15, reach: 0.03 }; // reach: PQ distance to each side
   const TINT_LEVELS = [0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];
   const TINT_REF = 20; // brighter gray to compare the hue against
   let tintLevel = 0.1;
@@ -1366,7 +1417,7 @@
       const cell = document.createElement("div");
       cell.className = "cal-bar";
       cell.dataset.nits = n;
-      cell.title = i ? `${fmtLevel(n)} nits: click if the jump is here` : "Black";
+      cell.title = i ? `${fmtLevel(n)} nits` : "Black";
       const img = document.createElement("img");
       img.className = "hdr";
       img.src = `/api/hdr/solid.png?c=${n},${n},${n}${calSdr()}`;
@@ -1416,22 +1467,20 @@
     $("tintReadout").textContent = `At ${fmtLevel(tintLevel)} nits: red ${f(t.r)} · green ${f(t.g)} · blue ${f(t.b)}`;
   }
 
-  // Checkpoint: the settings before the first of a run of Calibrate changes. "Back to before
-  // calibrating" is offered while the settings are still exactly what the last Calibrate change made.
-  let calCheckpoint = null; // { before, after } config JSON
+  // One Calibrate change = one undo step, tagged with the settings from before this run of them, so
+  // "Back to before calibrating" keeps working after undo and redo (see histCurrent)
   function calChange(apply) {
-    const before = JSON.stringify(getConfig());
-    if (!calCheckpoint || calCheckpoint.after !== before) calCheckpoint = { before, after: null };
+    commitHistory(); // a pending slider edit is its own step, not part of calibrating
+    const base = histCurrent.calBase ?? histCurrent.json;
     apply();
-    calCheckpoint.after = JSON.stringify(getConfig());
-    commitHistory();
+    commitHistory(base);
     updateCalState();
     calApply();
   }
   function calRestoreCheckpoint() {
-    if (!calCheckpoint) return;
-    applyConfigToUI(JSON.parse(calCheckpoint.before));
-    calCheckpoint = null;
+    commitHistory();
+    if (!histCurrent.calBase) return;
+    applyConfigToUI(JSON.parse(histCurrent.calBase));
     commitHistory();
     renderCalibrate();
     calApply();
@@ -1441,15 +1490,17 @@
   function updateCalState() {
     const el = $("calApplyState");
     if (!el) return;
-    const cfgJson = JSON.stringify(getConfig());
-    $("btnCalCheckpoint").classList.toggle("hidden", !calCheckpoint || calCheckpoint.after !== cfgJson);
-    if (currentView === "calibrate" && $("tintReadout")) updateTintReadout();
+    const canReset = histCurrent && histCurrent.calBase && histCurrent.json === JSON.stringify(getConfig());
+    $("btnCalCheckpoint").classList.toggle("unavailable", !canReset);
+    if (currentView === "calibrate") { updateTintReadout(); updateCalReach(); }
     const key = applyKey();
     const [text, cls] = applying ? ["Applying…", ""]
-      : key === lastAppliedKey ? ["Applied ✓", "ok"]
       : key === lastFailedKey ? ["Apply failed", "err"]
+      : steppedDown() ? ["Paused", ""]
+      : key === lastAppliedKey ? ["Applied ✓", "ok"]
       : ["Not applied", ""];
     el.textContent = text;
+    el.title = text === "Paused" ? steppedDownText() : "";
     el.className = `cal-apply-state ${cls}`;
   }
 
@@ -1458,16 +1509,55 @@
   async function calApply() {
     const run = ++calApplyRun;
     while (applying) await sleep(100);
-    if (run !== calApplyRun || applyKey() === lastAppliedKey) return;
+    await refreshActive();
+    if (run !== calApplyRun) return;
+    if (steppedDown()) return toast(steppedDownText(), false, 7000);
+    if (applyKey() === lastAppliedKey) return;
     await doApply(true);
     updateCalState();
   }
 
+  // What a click at the hovered level changes: a hill over the ramp, a line under each bar, and the
+  // numbers. Only shown while hovering, or while using Reach (then for the last clicked level).
+  let calHover = null, calPin = null, calReachUsed = false;
+  const CAL_MIN_NITS = 0.0005; // anything darker counts as black
+  const signedPct = (g) => `${g < 1 ? "\u2212" : "+"}${Math.abs((g - 1) * 100).toFixed(0)}%`;
+  function updateCalReach() {
+    const show = calHover !== null || calReachUsed;
+    $("calLevels").classList.toggle("show-reach", show);
+    if (!show) return; // keeps its last shape while fading out
+    const top = C.nitsToPq(calOpt.top);
+    const nits = calHover ?? calPin ?? C.pqToNits(top * 0.4);
+    if (nits <= CAL_MIN_NITS) { // black: nothing to change, so a marker but no hill
+      $("calHill").setAttribute("points", "");
+      for (const k of ["x1", "x2"]) $("calHillMid").setAttribute(k, 1);
+      $("calBars").querySelectorAll(".cal-bar").forEach((b) => b.style.setProperty("--w", 0));
+      $("calReachText").textContent = "0 nits: black always stays black";
+      return;
+    }
+    const x0 = C.nitsToPq(nits), ch = K.levelChange(getConfig(), nits, calOpt);
+    const W = 1000, H = 30, pts = [];
+    for (let i = 0; i <= 60; i++) {
+      const x = ch.lo + ((ch.hi - ch.lo) * i) / 60;
+      pts.push(`${((x / top) * W).toFixed(1)},${(H - ch.weight(x) * (H - 2)).toFixed(1)}`);
+    }
+    const px = (x) => ((x / top) * W).toFixed(1);
+    $("calHill").setAttribute("points", `${px(ch.lo)},${H} ${pts.join(" ")} ${px(ch.hi)},${H}`);
+    for (const [k, v] of [["x1", px(x0)], ["x2", px(x0)]]) $("calHillMid").setAttribute(k, v);
+    $("calBars").querySelectorAll(".cal-bar").forEach((b) => {
+      b.style.setProperty("--w", ch.weight(C.nitsToPq(Number(b.dataset.nits))).toFixed(3));
+    });
+    const low = C.pqToNits(ch.lo);
+    $("calReachText").textContent = `${fmtLevel(nits)} nits ${signedPct(ch.gain(x0))}, `
+      + `${low <= CAL_MIN_NITS ? "fading out at black" : `unchanged below ${fmtLevel(low)}`} and above ${fmtLevel(C.pqToNits(ch.hi))} nits`
+      + (ch.pushed ? " (pushing neighbours along)" : "");
+  }
+
   function calFixAt(nits) {
-    if (!(nits > 0.0005)) return toast("Click a level above black.", false, 1800);
+    if (!(nits > CAL_MIN_NITS)) return toast("Click a level above black.", false, 1800);
+    calPin = nits;
     calChange(() => {
-      const next = K.fixJump(getConfig(), nits, { amount: calOpt.amount, dir: calOpt.dir });
-      controlPoints = next.control_points.map((p) => p.slice());
+      controlPoints = K.adjustLevel(getConfig(), nits, calOpt).control_points.map((p) => p.slice());
       selectedIdx = -1;
       onChange();
     });
@@ -1485,6 +1575,8 @@
     if (C.makeCurve(getConfig())(0) > 0) {
       return toast("Set Black floor offset to 0 or below first: the pattern's black pixels must stay black.", true, 7000);
     }
+    await refreshActive();
+    if (steppedDown()) return toast(steppedDownText(), true);
     if (applyKey() !== lastAppliedKey) {
       toast("Applying the current settings first, so the measurement knows which curve is active…", false, 3000);
       await calApply();
@@ -1600,21 +1692,36 @@
       $(id).querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
       calOpt[key] = Number(b.dataset[attr]);
       if (key === "top") renderCalibrate();
+      else updateCalReach();
     });
     seg("calRange", "top", "top");
     seg("calDir", "dir", "dir");
     seg("calAmount", "amount", "amount");
-    $("calBars").addEventListener("click", (e) => {
+    // Level under the pointer on the bars or the ramp (null: not on one)
+    const levelAt = (e) => {
       const bar = e.target.closest(".cal-bar");
-      if (bar) calFixAt(Number(bar.dataset.nits));
-    });
-    $("calRamp").addEventListener("click", (e) => {
+      if (bar) return Number(bar.dataset.nits);
       const img = $("calRamp").querySelector("img");
-      if (!img) return;
+      if (!img || !$("calRamp").contains(e.target)) return null;
       const r = img.getBoundingClientRect();
-      if (e.clientY > r.bottom) return; // the scale labels
-      calFixAt(C.pqToNits(clamp((e.clientX - r.left) / r.width, 0, 1) * C.nitsToPq(calOpt.top)));
-    });
+      if (e.clientY > r.bottom) return null; // the scale labels
+      return C.pqToNits(clamp((e.clientX - r.left) / r.width, 0, 1) * C.nitsToPq(calOpt.top));
+    };
+    for (const id of ["calBars", "calRamp"]) {
+      $(id).addEventListener("click", (e) => { const n = levelAt(e); if (n !== null) calFixAt(n); });
+      $(id).addEventListener("pointermove", (e) => {
+        const n = levelAt(e);
+        if (n === null && id === "calBars") return; // the thin gap between two bars
+        calHover = n;
+        updateCalReach();
+      });
+      $(id).addEventListener("pointerleave", () => { calHover = null; updateCalReach(); });
+    }
+    const useReach = (on) => { calReachUsed = on; updateCalReach(); };
+    $("calReach").addEventListener("input", (e) => { calOpt.reach = Number(e.target.value); useReach(true); });
+    $("calReach").addEventListener("pointerenter", () => useReach(true));
+    $("calReach").addEventListener("pointerleave", () => useReach(false));
+    $("calReach").addEventListener("blur", () => useReach(false));
     $("btnCalStart").addEventListener("click", startWizard);
     $("btnCalCheckpoint").addEventListener("click", calRestoreCheckpoint);
     $("tintLevel").addEventListener("click", (e) => {
@@ -1916,6 +2023,8 @@
       if (currentView === "profiles") refreshProfiles();
       if (currentView === "patterns") refreshPatternTarget().then((changed) => changed && renderPatterns());
       lastFailedKey = null;
+      activeFile = undefined; // not known for this display yet
+      refreshActive();
       scheduleSave();
       updateApplyState();
     });
@@ -1963,8 +2072,7 @@
         });
         const data = await res.json();
         if (data.ok) {
-          lastAppliedKey = key; // it is the active profile now; auto-apply has nothing to do
-          lastFailedKey = null;
+          setApplied(key, data.profile_name); // it is the active profile now; auto-apply has nothing to do
           scheduleSave();
           toast(data.message);
         } else toast(data.error || "Install failed.", true, data.needs_admin ? 9000 : 3500);
@@ -2005,7 +2113,7 @@
       });
       const data = await res.json();
       if (data.ok) {
-        lastAppliedKey = null;
+        lastAppliedKey = appliedFile = null;
         if ($("autoApply").checked) {
           $("autoApply").checked = false; // otherwise it would immediately re-apply
           restartAutoTimer();
@@ -2197,9 +2305,8 @@
     });
     const data = await res.json();
     toast(data.message || data.error, !data.ok);
-    if (data.ok && kind !== "delete" && p.file.startsWith("HDRForge_Live_")) lastAppliedKey = null;
+    refreshActive(); // choosing another profile here pauses auto-apply, like in Windows settings
     refreshProfiles();
-    updateApplyState();
   }
 
   function loadImported(data, source) {
@@ -2273,6 +2380,12 @@
       if (s.auto_apply.interval_s) $("autoApplyInterval").value = s.auto_apply.interval_s;
     }
     lastAppliedKey = s.last_applied || null;
+    appliedFile = s.applied_file || null;
+    if (lastAppliedKey && s.display && data.selected_display) {
+      // The same display gets a new id after a reboot
+      const last = JSON.parse(lastAppliedKey);
+      if (last.d === s.display.id) lastAppliedKey = JSON.stringify({ ...last, d: data.selected_display });
+    }
 
     if (s.config) applyConfigToUI(s.config);
     else {
@@ -2286,6 +2399,8 @@
     initialized = true;
     updatePresetUI();
     resetHistory();
+    await refreshActive();
+    setInterval(refreshActive, 2000);
     restartAutoTimer();
     resizeCurveCanvas();
   }

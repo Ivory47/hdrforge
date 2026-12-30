@@ -1,8 +1,8 @@
 // Near-black calibration math, shared by the UI (Calibrate tab) and the tests (run under Node).
 // Both tools edit only the spline control points (plus, for the measurement, the shadow
 // sliders), so the result stays an ordinary, editable curve:
-//   - fixJump: "there is a brightness jump at this level" -> lower (or raise) the curve's output
-//     at and below that level, fading back to unchanged a few octaves above it.
+//   - adjustLevel: "this level is too bright / too dark" -> scale the output there, fading to
+//     unchanged `reach` away on both sides, so levels that already look right stay as they are.
 //   - solveMatches: answers of the dither-matching wizard (VISUAL_CALIBRATION.md) -> a curve
 //     that makes each measured level come out at its true brightness.
 // Points are always set as *final* outputs (sliders + spline - identity, see curve.js makeCurve).
@@ -12,10 +12,6 @@
 
   const MIN_GAP = 0.004; // smallest PQ distance between two points (same as the curve editor)
   const clamp01 = (v) => Math.max(0, Math.min(1, v));
-  const smoothstep = (e0, e1, x) => {
-    const t = clamp01((x - e0) / (e1 - e0));
-    return t * t * (3 - 2 * t);
-  };
 
   // Keep outputs strictly increasing (measurement noise must never fold the curve back)
   function monotone(targets) {
@@ -54,24 +50,85 @@
     return out;
   }
 
-  // The user saw a jump at `jumpNits` (input level of the brighter side). dir -1: the brighter side
-  // is too bright (lifted near-black: lower everything up to the jump by `amount`, e.g. 0.15 = 15 %
-  // fewer nits); dir +1: the levels there look merged / crushed (raise them). Either way the change
-  // fades out over `spanOctaves` above the jump, so highlights and midtones are untouched.
-  function fixJump(cfg, jumpNits, { amount = 0.15, dir = -1, spanOctaves = 3 } = {}) {
-    const curve = C.makeCurve(cfg);
+  // Brightness change centred on input `nits`: full strength there, fading smoothly to nothing at
+  // `reach` (PQ distance, i.e. distance along the ramp) on both sides. `amount` 0.15 = 15 % fewer nits
+  // (dir -1) or the inverse of that (dir +1). The clicked level always gets the full amount: where it
+  // would catch up with its neighbours, they are pushed along just enough to stay distinct (the curve
+  // keeps a slope of PUSH_SLOPE, or its own if that is lower), however far that has to go.
+  // Returns what would happen, without changing anything: { lo, hi: changed range in PQ,
+  // out(pq): new curve, gain(pq): factor on the nits, weight(pq): gain relative to the clicked level's
+  // (0..1), pushed: whether it goes beyond `reach` }
+  const PUSH_SLOPE = 0.3, DX = 0.001;
+  function levelChange(cfg, nits, { amount = 0.15, dir = -1, reach = 0.03 } = {}) {
+    const curve = C.makeCurve(cfg), x0 = C.nitsToPq(nits);
     const a = Math.max(0, Math.min(0.6, amount));
-    const top = jumpNits * Math.pow(2, spanOctaves);
-    const lo2 = Math.log2(jumpNits), hi2 = Math.log2(top);
-    const weight = (n) => (n <= jumpNits ? 1 : 1 - smoothstep(lo2, hi2, Math.log2(n)));
-    const gain = (w) => (dir < 0 ? 1 - a * w : 1 + (a * w) / (1 - a));
-    const targets = grid(Math.min(0.005, jumpNits / 4), top, jumpNits / 4).map((n) => {
-      const x = C.nitsToPq(n);
-      const out = C.pqToNits(curve(x)) * gain(weight(n));
-      return [x, C.nitsToPq(out)];
-    });
+    const bell = (x) => (Math.abs(x - x0) >= reach ? 0 : 0.5 + 0.5 * Math.cos((Math.PI * (x - x0)) / reach));
+    const bellGain = (x) => (dir < 0 ? 1 - a * bell(x) : 1 + (a / (1 - a)) * bell(x));
+    const target = (x, old) => C.nitsToPq(C.pqToNits(old) * bellGain(x));
+    // Walk away from the clicked level; `side` is the way the change pushes (dir) or the other one
+    const walk = (side) => {
+      const out = [];
+      let x = x0, old = curve(x0), y = target(x0, old);
+      while (side < 0 ? x > 0 : x < 1) {
+        const nx = side < 0 ? Math.max(0, x - DX) : Math.min(1, x + DX);
+        const nOld = curve(nx), dx = Math.abs(nx - x);
+        let ny = target(nx, nOld);
+        if (side === dir) {
+          let gap = Math.min(PUSH_SLOPE * dx, Math.abs(nOld - old) * Math.min(1, bellGain(nx)));
+          if (dir < 0) gap = Math.min(gap, x > 0 ? (y * dx) / x : 0); // head for black, never cut off above it
+          ny = dir < 0 ? Math.min(ny, y - gap) : Math.min(1, Math.max(ny, y + gap));
+        }
+        out.push([nx, ny]);
+        x = nx; old = nOld; y = ny;
+        if (Math.abs(x - x0) >= reach && Math.abs(y - old) < 1e-7) break;
+      }
+      return out;
+    };
+    const below = walk(-1).reverse(), above = walk(1);
+    const pts = [...below, [x0, target(x0, curve(x0))], ...above];
+    const lo = pts[0][0], hi = pts[pts.length - 1][0];
+    const out = (x) => {
+      if (x <= lo || x >= hi) return curve(x);
+      let i = 0, j = pts.length - 1;
+      while (j - i > 1) { const m = (i + j) >> 1; if (pts[m][0] <= x) i = m; else j = m; }
+      const t = (x - pts[i][0]) / (pts[j][0] - pts[i][0]);
+      return pts[i][1] + t * (pts[j][1] - pts[i][1]);
+    };
+    const gain = (x) => { const n = C.pqToNits(curve(x)); return n > 0 ? C.pqToNits(out(x)) / n : 1; };
+    const full = gain(x0) - 1;
+    const weight = (x) => (full ? clamp01((gain(x) - 1) / full) : 0);
+    return { lo, hi, out, gain, weight, pushed: lo < x0 - reach - 2 * DX || hi > x0 + reach + 2 * DX };
+  }
+
+  // Apply a levelChange: the points already in its range move with it, new ones are added between them
+  function adjustLevel(cfg, nits, opts = {}) {
+    const ch = levelChange(cfg, nits, opts);
+    const x0 = C.nitsToPq(nits), step = Math.max(MIN_GAP, (opts.reach || 0.03) / 5);
+    // One unchanged point beyond each end keeps the spline from bending outside the range
+    const from = ch.lo - step * 1.5, to = ch.hi + step * 1.5;
+    const xs = cfg.control_points.map((p) => Number(p[0])).filter((x) => x > 0 && x < 1 && x > from && x < to);
+    const add = (x, gap) => { if (x > 0 && x < 1 && xs.every((q) => Math.abs(q - x) >= gap)) xs.push(x); };
+    add(x0, MIN_GAP);
+    for (const x of [ch.lo, ch.hi, ch.lo - step, ch.hi + step]) add(x, MIN_GAP);
+    for (let k = 1; k < 5; k++) { add(x0 - k * step, Math.max(MIN_GAP, step * 0.6)); add(x0 + k * step, Math.max(MIN_GAP, step * 0.6)); }
     const next = cloneCfg(cfg);
-    next.control_points = setFinalPoints(next, targets, 0, C.nitsToPq(top) + 1e-9);
+    next.control_points = setFinalPoints(next, xs.map((x) => [x, ch.out(x)]), from, to);
+    // Add points where the spline visibly misses the wanted curve: pushed levels, and old segments
+    // outside the range that the new points split
+    const old = cfg.control_points.map((p) => Number(p[0]));
+    const left = Math.max(0, ...old.filter((x) => x <= from)), right = Math.min(1, ...old.filter((x) => x >= to));
+    for (let k = 0; k < 16; k++) {
+      const now = C.makeCurve(next);
+      let worst = 5e-5, at = null;
+      for (const [a, b] of [[left, ch.lo], [ch.lo, ch.hi], [ch.hi, right]]) {
+        for (let i = 1; i < 60; i++) {
+          const x = a + ((b - a) * i) / 60, d = Math.abs(now(x) - ch.out(x));
+          if (d > worst && next.control_points.every((p) => Math.abs(p[0] - x) >= MIN_GAP)) { worst = d; at = x; }
+        }
+      }
+      if (at === null) break;
+      next.control_points = setFinalPoints(next, [[at, ch.out(at)]], at - 1e-6, at + 1e-6);
+    }
     return next;
   }
 
@@ -153,7 +210,7 @@
     return setTint(cfg, nits, g);
   }
 
-  const api = { setFinalPoints, fixJump, solveMatches, tintAt, setTint, nudgeTint, MIN_GAP };
+  const api = { setFinalPoints, levelChange, adjustLevel, solveMatches, tintAt, setTint, nudgeTint, MIN_GAP };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.HDRCalibrate = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -299,12 +299,13 @@ def test_live_apply_always_uses_new_profile():
         (color_dir / "HDRStudio_Live_A.icm").write_bytes(b"old 420-nit profile")
         (color_dir / "Unrelated.icm").write_bytes(b"keep me")
         fake = _FakeMscms(color_dir)
+        kw = dict(mscms=fake, color_dir=color_dir, query=fake.default, user_scope=lambda luid, src: 1)
         fake.associated.add("HDRStudio_Live_A.icm")
 
         names = []
         for peak in (460.0, 1000.0, 1000.0):
             icc = build_icc_profile(ProfileConfig(max_nits=peak))
-            res = win_display.apply_hdr_profile(icc, "0:1:0", staging, mscms=fake, color_dir=color_dir)
+            res = win_display.apply_hdr_profile(icc, "0:1:0", staging, **kw)
             assert res["ok"], res
             assert Path(res["installed_path"]).read_bytes() == icc, "Windows would use stale bytes"
             assert fake.associated == {res["profile_name"]}, fake.associated
@@ -327,25 +328,52 @@ def test_install_named_profile_replaces_same_name():
         color_dir, staging = Path(tmp, "color"), Path(tmp, "staging")
         color_dir.mkdir()
         fake = _FakeMscms(color_dir)
+        kw = dict(mscms=fake, color_dir=color_dir, query=fake.default, user_scope=lambda luid, src: 1)
         # A live profile is active before the named install
         live = win_display.apply_hdr_profile(build_icc_profile(ProfileConfig()), "0:1:0", staging,
-                                             mscms=fake, color_dir=color_dir)
+                                             **kw)
         assert live["ok"]
         first = build_icc_profile(ProfileConfig(name="My HDR", max_nits=460))
-        res = win_display.apply_hdr_profile(first, "0:1:0", staging, mscms=fake, color_dir=color_dir,
+        res = win_display.apply_hdr_profile(first, "0:1:0", staging, **kw,
                                             profile_name="My HDR.icm")
         assert res["ok"] and res["profile_name"] == "My HDR.icm" and not res["replaced"]
         assert fake.associated == {"My HDR.icm"} and not list(color_dir.glob("HDR*_Live_*"))
         # Same name, new settings: Windows would keep the old file, so it must be replaced
         second = build_icc_profile(ProfileConfig(name="My HDR", max_nits=1000))
-        res = win_display.apply_hdr_profile(second, "0:1:0", staging, mscms=fake, color_dir=color_dir,
+        res = win_display.apply_hdr_profile(second, "0:1:0", staging, **kw,
                                             profile_name="My HDR.icm")
         assert res["ok"] and res["replaced"], res
         assert (color_dir / "My HDR.icm").read_bytes() == second
         assert fake.associated == {"My HDR.icm"}
         for bad in ("HDRForge_Live_1.icm", "HDRStudio_Live_1.icm", "..\\evil.icm", "noext"):
-            assert not win_display.apply_hdr_profile(second, "0:1:0", staging, mscms=fake, color_dir=color_dir,
+            assert not win_display.apply_hdr_profile(second, "0:1:0", staging, **kw,
                                                      profile_name=bad)["ok"], bad
+
+
+def test_apply_uses_the_list_windows_uses():
+    # Found on a real system: the monitor got a new driver key that uses the system-wide list, so
+    # profiles added to the per-user list were reported as applied but never used.
+    with tempfile.TemporaryDirectory() as tmp:
+        color_dir, staging = Path(tmp, "color"), Path(tmp, "staging")
+        color_dir.mkdir()
+        (color_dir / "Vendor.icm").write_bytes(b"vendor")
+        for scope, scope_name in ((0, "system_wide"), (1, "current_user")):
+            (color_dir / "HDRForge_Live_1_old.icm").write_bytes(b"old live profile")
+            fake = _FakeMscms(color_dir)
+            fake.lists = {0: ["Vendor.icm"], 1: ["HDRForge_Live_1_old.icm"]}
+            kw = dict(mscms=fake, color_dir=color_dir, query=fake.default, user_scope=lambda luid, src, s=scope: s)
+            for name in (None, "Mine.icm", None, "Mine.icm"):
+                icc = build_icc_profile(ProfileConfig())
+                res = win_display.apply_hdr_profile(icc, "0:1:0", staging, profile_name=name, **kw)
+                assert res["ok"] and res["scope"] == scope_name, res
+                assert fake.default(scope) == res["profile_name"], (scope, fake.lists)
+                assert res["profile_name"] not in fake.lists[1 - scope], fake.lists
+            assert "HDRForge_Live_1_old.icm" not in fake.lists[1], "old live profile left in the other list"
+
+        # Windows accepts every call but keeps using something else: that is a failure, not "applied"
+        kw["query"] = lambda sc, luid, src: "Vendor.icm"
+        res = win_display.apply_hdr_profile(build_icc_profile(ProfileConfig()), "0:1:0", staging, **kw)
+        assert not res["ok"] and "Vendor.icm" in res["error"], res
 
 
 def test_preset_save_keeps_history_and_undo_restores():
@@ -490,19 +518,46 @@ for (const [name, cfg] of Object.entries(base)) {
   const early = K.solveMatches(cfg, m1.slice(0, 4), 100), earlyEmit = shown(early);
   out[name].early = [3, 1, 0.3, 0.05].map((n) => earlyEmit(n) / n - 1);
   out[name].raw = [3, 1, 0.3, 0.05].map((n) => shown(cfg)(n) / n - 1);
-  // Jump fixer: 20 % darker at 0.5 nits and below, fading out by 4 nits
-  const jumpNits = (c) => { const f = C.makeCurve(c); return (n) => C.pqToNits(f(C.nitsToPq(n))); };
-  const before = jumpNits(cfg);
-  const dark = K.fixJump(cfg, 0.5, { amount: 0.2, dir: -1 }), lift = K.fixJump(cfg, 0.5, { amount: 0.2, dir: 1 });
+  // Level adjuster: 0.5 nits, reach 0.03 PQ (about 0.24 to 0.9 nits)
+  const nitsOf = (c) => { const f = C.makeCurve(c); return (n) => C.pqToNits(f(C.nitsToPq(n))); };
+  const before = nitsOf(cfg);
+  const opt = { amount: 0.15, reach: 0.03 };
+  const at = [0.5, 0.35, 0.7, 0.02, 0.1, 0.2, 1.1, 5, 100, 1000];
+  const ratios = (c) => at.map((n) => nitsOf(c)(n) / before(n));
   let many = cfg;
-  for (const n of [0.5, 0.3, 1, 0.5, 2, 0.05, 0.5, 0.2]) many = K.fixJump(many, n, { amount: 0.15, dir: -1 });
+  for (const n of [0.5, 0.3, 1, 0.5, 2, 0.05, 0.5, 0.2]) {
+    for (const dir of [-1, -1, 1]) many = K.adjustLevel(many, n, { amount: 0.3, dir, reach: 0.02 });
+  }
   const manyF = C.makeCurve(many);
-  out[name].jump = {
-    dark: [0.1, 0.5, 4, 100].map((n) => jumpNits(dark)(n) / before(n)),
-    lift: [0.1, 0.5, 4, 100].map((n) => jumpNits(lift)(n) / before(n)),
+  // A narrow fix must survive a later wide one (both at 0.5 nits: the gains multiply)
+  const narrow = K.adjustLevel(cfg, 0.5, opt), wide = K.adjustLevel(narrow, 0.5, { amount: 0.08, reach: 0.12 });
+  // Clicking one spot over and over always works: neighbours are pushed along, never merged or swapped,
+  // and the levels on the other side stay as they were
+  const push = (dir) => {
+    let c = cfg, worst = 0;
+    for (let i = 0; i < 12; i++) {
+      const was = nitsOf(c)(0.5);
+      c = K.adjustLevel(c, 0.5, { amount: 0.15, dir, reach: 0.02 });
+      worst = Math.max(worst, Math.abs(nitsOf(c)(0.5) / was / (dir < 0 ? 0.85 : 1 / 0.85) - 1));
+    }
+    const f = C.makeCurve(c), o = C.makeCurve(cfg);
+    const xs = levels.filter((x) => x <= C.nitsToPq(50)), rel = [];
+    for (let i = 1; i < xs.length; i++) {
+      const slope = (g) => (g(xs[i]) - g(xs[i - 1])) / (xs[i] - xs[i - 1]);
+      rel.push(slope(f) / Math.min(0.3, slope(o)));
+    }
+    return { worst, minRel: Math.min(...rel), points: c.control_points.length,
+      other: nitsOf(c)(dir < 0 ? 1.2 : 0.2) / before(dir < 0 ? 1.2 : 0.2),
+      black: f(0), top: f(C.nitsToPq(1000)) - o(C.nitsToPq(1000)) };
+  };
+  out[name].level = {
+    dark: ratios(K.adjustLevel(cfg, 0.5, { ...opt, dir: -1 })),
+    lift: ratios(K.adjustLevel(cfg, 0.5, { ...opt, dir: 1 })),
+    wide: nitsOf(wide)(0.5) / before(0.5),
     manyPoints: many.control_points.length,
     manyMonotone: levels.every((x, i) => i === 0 || manyF(x) >= manyF(levels[i - 1])),
     manyAbove: [20, 100, 1000].map((n) => manyF(C.nitsToPq(n)) - C.makeCurve(cfg)(C.nitsToPq(n))),
+    up: push(1), down: push(-1),
   };
 }
 process.stdout.write(JSON.stringify(out));
@@ -511,7 +566,7 @@ process.stdout.write(JSON.stringify(out));
 
 def test_near_black_calibration_math():
     """calibrate.js: the dither wizard's answers make each measured level come out right on a
-    simulated lifted-black panel, and the jump fixer changes only the shadows."""
+    simulated lifted-black panel, and the level adjuster changes only levels within its reach."""
     node = shutil.which("node")
     if not node:
         print("    (skipped: node not installed)")
@@ -530,13 +585,21 @@ def test_near_black_calibration_math():
         # The spline segment right above the changed range bends a little (150 nits: < 0.5 %); highlights exact
         assert abs(r["above"][0]) < 0.002 and max(abs(d) for d in r["above"][1:]) < 1e-9, (name, r["above"])
         assert r["monotone"] and r["points"] < 40, name
-        j = r["jump"]
-        assert abs(j["dark"][0] - 0.8) < 0.03 and abs(j["dark"][1] - 0.8) < 0.03, (name, j["dark"])
-        assert abs(j["lift"][1] - 1 / 0.8) < 0.04, (name, j["lift"])
-        for ratios in (j["dark"], j["lift"]):
-            assert abs(ratios[2] - 1) < 0.01 and abs(ratios[3] - 1) < 1e-9, (name, "unchanged from 8x the jump up")
-        assert j["manyMonotone"] and j["manyPoints"] < 40, (name, j["manyPoints"])
-        assert max(abs(d) for d in j["manyAbove"][:2]) < 1e-3 and j["manyAbove"][2] == 0, (name, j["manyAbove"])
+        j = r["level"]
+        for ratios, peak in ((j["dark"], 0.85), (j["lift"], 1 / 0.85)):
+            assert abs(ratios[0] - peak) < 0.01, (name, "full change at the clicked level", ratios)
+            for near in ratios[1:3]:
+                assert 0.2 < (near - 1) / (peak - 1) < 0.9, (name, "less to both sides", ratios)
+            assert all(abs(v - 1) < 0.002 for v in ratios[3:]), (name, "unchanged beyond the reach", ratios)
+        assert abs(j["wide"] - 0.85 * 0.92) < 0.01, (name, j["wide"])
+        assert j["manyMonotone"] and j["manyPoints"] < 60, (name, j["manyPoints"])
+        assert max(abs(d) for d in j["manyAbove"]) < 1e-3, (name, j["manyAbove"])
+        for way in ("up", "down"):
+            u = j[way]
+            assert u["worst"] < 0.02, (name, way, "every click does its full amount", u)
+            assert u["minRel"] > 0.1, (name, way, "levels stay distinct", u)
+            assert abs(u["other"] - 1) < 0.01, (name, way, "the side it moves away from is unchanged", u)
+            assert u["black"] == 0 and abs(u["top"]) < 1e-6 and u["points"] < 60, (name, way, u)
     # Stopped early: below the darkest match the panel's own error is carried on, whatever the old
     # curve did there. The simulated panel's error keeps growing toward black, so that only partly
     # corrects it, but clearly better than leaving the panel uncorrected.
@@ -929,6 +992,17 @@ def test_http_server():
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/init") as r:
             init_data = json.loads(r.read())
             assert "presets" in init_data and "color_spaces" in init_data
+        # What Windows uses now (the page pauses auto-apply when it isn't HDRForge's profile)
+        real_active = app.win_display.active_hdr_profile
+        try:
+            for name in ("Other.icm", None):
+                app.win_display.active_hdr_profile = lambda display_id, n=name: {"active": n if display_id == "0:1:2" else "?"}
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/active?display=0:1:2") as r:
+                    assert json.loads(r.read()) == {"ok": True, "active": name}
+        finally:
+            app.win_display.active_hdr_profile = real_active
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/active?display=junk") as r:
+            assert json.loads(r.read())["ok"] is False, "unknown must not look like 'no profile'"
         real_presets, app.PRESETS_DIR = app.PRESETS_DIR, Path(tmp.name, "presets")
         app.PRESETS_DIR.mkdir()
         try:

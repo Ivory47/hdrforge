@@ -155,13 +155,13 @@
       <div class="patterns-wrap hidden" id="calibrateWrap">
         <div class="pattern-controls">
           <span id="calTarget">Near-black tools. They change the curve and apply it live (needs Administrator).</span>
-          <button id="btnCalCheckpoint" class="btn btn-xs btn-ghost cal-checkpoint hidden" title="Undo everything the Calibrate tools changed since you started using them (only while nothing else was changed)">Back to before calibrating</button>
+          <button id="btnCalCheckpoint" class="btn btn-xs btn-ghost cal-checkpoint unavailable" title="Undo all Calibrate changes made in a row, back to the last other edit">Back to before calibrating</button>
           <span id="calApplyState" class="cal-apply-state"></span>
         </div>
         <div class="pattern-stage cal-stage-box">
           <div class="pattern-block">
-            <div class="pattern-title">Fix a jump</div>
-            <div class="pattern-note">Click the first bar that is clearly brighter than it should be next to the bar on its left (or click the ramp where it jumps). That level and everything darker is pulled down, fading back to normal a few steps higher, and applied right away. Repeat until the steps look even. Ctrl+Z undoes a click.</div>
+            <div class="pattern-title">Adjust brightness levels</div>
+            <div class="pattern-note">Click a bar or a spot on the ramp to make that level darker or brighter. Its neighbours follow less the further away they are, and nothing changes beyond the hill shown over the ramp. Reach sets how wide it is. A level that catches up with its neighbours pushes them along. Each click is applied right away; Ctrl+Z takes it back.</div>
             <div class="cal-row">
               <div class="segmented" id="calRange" title="Brightness range of the bars">
                 <button data-top="1">0&ndash;1 nits</button>
@@ -169,17 +169,26 @@
                 <button data-top="25">0&ndash;25 nits</button>
               </div>
               <div class="segmented" id="calDir">
-                <button data-dir="-1" class="active" title="The bar you click looks too bright: darken it and the levels below">Too bright</button>
-                <button data-dir="1" title="The bar you click looks the same as the one on its left: brighten it and the levels below">Merged / too dark</button>
+                <button data-dir="-1" class="active">Darker</button>
+                <button data-dir="1">Brighter</button>
               </div>
               <div class="segmented" id="calAmount" title="How much one click changes">
                 <button data-amount="0.08">Fine</button>
                 <button data-amount="0.15" class="active">Normal</button>
                 <button data-amount="0.3">Coarse</button>
               </div>
+              <label class="cal-reach" title="How far the change spreads to darker and brighter levels">Reach
+                <input type="range" id="calReach" min="0.01" max="0.15" step="0.0025" value="0.03" />
+              </label>
             </div>
+            <div id="calLevels">
             <div id="calBars" class="cal-bars"></div>
+            <svg class="cal-hill" viewBox="0 0 1000 30" preserveAspectRatio="none" aria-hidden="true">
+              <polygon id="calHill" /><line id="calHillMid" y1="0" y2="30" />
+            </svg>
             <div id="calRamp" class="ramp cal-ramp"></div>
+            <div id="calReachText" class="cal-readout"></div>
+            </div>
           </div>
           <div class="pattern-block">
             <div class="pattern-title">Near-black tint</div>

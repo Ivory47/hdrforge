@@ -20,15 +20,19 @@
 - Not checked on the real panel yet: whether Chromium shows the pattern exactly 1:1 at
   fractional display scaling, and how repeatable people's matches are.
 
-The **Fix a jump** tool next to it (`fixJump`) is separate: click the bar where near-black
-jumps, and that level and everything darker is scaled down (or up) by 8/15/30 %, fading
-back to unchanged 3 octaves higher; each click applies live and is one undo step.
+The **Adjust brightness levels** tool next to it (`adjustLevel`) is separate: click a level to
+scale it down (or up) by 8/15/30 %. The change fades to nothing at `reach` (PQ distance, so it is
+symmetric on the ramp) on both sides; levels beyond that keep their output. The clicked
+level always gets the full amount: where it catches up with its neighbours, `levelChange` pushes
+them along just enough to stay distinct, and the hill over the ramp shows how far that goes.
+Each click applies live and is one undo step.
 
 **Near-black tint** (`nudgeTint`): pick a dark level and press Greener / Pinker / Warmer /
 Cooler (1.5 % per press, BT.2020 luminance kept); it sets R/G/B curve points at that level.
 
-All Calibrate changes can be undone together with "Back to before calibrating" while
-nothing else has been changed since.
+"Back to before calibrating" undoes a run of Calibrate changes. Each undo entry made by a Calibrate
+change remembers the settings from before its run, so it also works after undo/redo; any other
+edit ends the run.
 
 ---
 

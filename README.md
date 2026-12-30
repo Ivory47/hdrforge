@@ -70,7 +70,7 @@ Something wrong? **Revert** puts your display back to normal.
 - **Curve editor** with a near-black zoom view
 - **Colour**: saturation, white point, CIE plot
 - **HDR test patterns** to check your changes
-- **Calibrate tab** for near-black: click where the dark steps jump to smooth it out, fix a tint in dark grays, or measure your panel by matching a square to a pixel pattern (needs Edge)
+- **Calibrate tab** for near-black: click a dark level to make it and its neighbours darker or brighter, fix a tint in dark grays, or measure your panel by matching a square to a pixel pattern (needs Edge)
 - **R / G / B curves** that keep their offset from the brightness curve
 - **Pick from screen**: read the HDR brightness of any pixel
 - **Presets** with undo / redo
@@ -80,6 +80,7 @@ Something wrong? **Revert** puts your display back to normal.
 ## Good to know
 
 - No colorimeter support: you adjust by eye.
+- If you pick another colour profile in Windows, HDRForge pauses until you press **Apply live** or pick its profile again.
 - Settings and presets live in `%LOCALAPPDATA%\HDRForge`.
 - If the app closes by itself, `%LOCALAPPDATA%\HDRForge\hdrforge.log` says why (start-up, Administrator prompt, the Edge window, errors).
 
